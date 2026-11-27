@@ -174,7 +174,7 @@
   .reset-node:is(:hover, :focus-visible)::after { box-shadow: 0 0 0 3px var(--accent-bg); }
   .reset-label {
     position: absolute; top: -22px; left: 50%; transform: translateX(-50%); white-space: nowrap; color: var(--mark);
-    font-size: 12px; font-variant-numeric: tabular-nums; font-weight: 650; pointer-events: none; display: var(--label,none);
+    font-size: 12px; font-variant-numeric: tabular-nums; font-weight: 650; display: var(--label,none);
   }
   .expiry-line, .expiry-link { position: absolute; background: var(--amber-edge); left: var(--x); pointer-events: none; }
   .expiry-line { top: calc(var(--y) + var(--rail)); height: 17px; width: 1px; }
@@ -295,6 +295,9 @@
   <p class="p-title" id="p-title"></p><p class="p-date" id="p-date"></p><p class="p-note" id="p-note"></p>
   <div class="p-actions"><button type="button" id="card-adjust" data-copy="adjust" hidden></button><button type="button" id="card-action"></button></div>
 </div>
+<div class="popover" id="reset-tooltip" role="tooltip" hidden>
+  <p class="p-title"></p><p class="p-date"></p>
+</div>
 <div id="status" class="live" role="status"></div>
 <script>
 const day = 86400000;
@@ -309,6 +312,8 @@ let queuedSnapshot = null;
 let layoutPending = false;
 const $=selector=>document.querySelector(selector);
 const matrix=$('#matrix'), chart=$('.chart'), popup=$('#popover'), action=$('#card-action'), slider=$('#range');
+const resetTooltip=$('#reset-tooltip');
+const popupAnchors='.expiry-node,.expiry-anchor,.reset-node';
 const adjust=$('#card-adjust'), refresh=$('#refresh-quota'), snapshotTime=$('#snapshot');
 const ranges={day:35,month:2};
 let unit='day', end=0, drag=null, hover=null, closeTimer=0, resizeTimer=0;
@@ -560,6 +565,7 @@ function renderCycle(account,{newHandles=true}={}){
     prior=event.time;
   }
   rail.replaceChildren(fragments);
+  if(hover&&resets.contains(hover.anchor))closePopup();
   resets.replaceChildren();
   if(!Number.isFinite(account.reset)&&simulations.size===0)resets.append(element('span','unknown-reset',label('resetUnknown')));
   let last=-Infinity;
@@ -572,9 +578,12 @@ function renderCycle(account,{newHandles=true}={}){
     const style=label(event.known?'knownReset':event.projected?'simulatedReset':'forecastReset');
     const node=element('button','reset-node'+cls);
     node.type='button';node.tabIndex=-1;
-    node.dataset.reset=event.time;node.setAttribute('aria-label',style+' '+exact(event.time));node.title=style+' '+exact(event.time);
+    node.dataset.reset=event.time;
+    node.dataset.account=account.id;
+    node.dataset.resetLabel=style;
+    node.setAttribute('aria-label',style+' '+exact(event.time));
     const farFromHandle=activeTime===undefined||Math.abs(x-percent(activeTime)*w)>58;
-    if(x-last>58&&farFromHandle){node.style.setProperty('--label','inline');last=x}
+    if(x-last>58&&farFromHandle){node.style.setProperty('--label','inline');node.tabIndex=0;last=x}
     node.append(element('span','reset-label',short(event.time)));
     resets.append(at(node,percent(event.time)));
   }
@@ -604,22 +613,46 @@ function renderCycle(account,{newHandles=true}={}){
 }
 function closePopup(){
   clearTimeout(closeTimer);
-  if(hover)hover.anchor.setAttribute('aria-expanded','false');
-  popup.hidden=true;hover=null;
+  if(!hover)return;
+  if(hover.panel===popup)hover.anchor.setAttribute('aria-expanded','false');
+  hover.panel.hidden=true;
+  hover=null;
 }
-function deferClose(fallback=false){
+function deferClose(){
   clearTimeout(closeTimer);
   closeTimer=setTimeout(()=>{
     const active=document.activeElement;
-    if(!fallback&&(popup.contains(active)||active===hover?.anchor))return;
+    if(hover&&(hover.panel.contains(active)||active===hover.anchor))return;
     closePopup();
   },130);
 }
+function positionPopup(panel,anchor){
+  panel.hidden=false;
+  const rect=anchor.getBoundingClientRect();
+  const x=clamp(rect.left+rect.width/2-panel.offsetWidth/2,8,window.innerWidth-panel.offsetWidth-8);
+  const dateBounds=anchor.querySelector('.reset-label')?.getBoundingClientRect();
+  const top=dateBounds?.height?dateBounds.top:rect.top;
+  const above=top-panel.offsetHeight-5;
+  const below=rect.bottom+5;
+  const preferAbove=panel===resetTooltip&&above>=8;
+  const fitsBelow=below+panel.offsetHeight+2<window.innerHeight;
+  const y=preferAbove||!fitsBelow?Math.max(8,above):below;
+  panel.style.left=x+'px';panel.style.top=y+'px';
+}
 function openPopup(anchor){
   clearTimeout(closeTimer);
+  if(anchor.matches('.reset-node')){
+    if(hover?.anchor!==anchor)closePopup();
+    const account=rowFor(anchor.dataset.account);
+    resetTooltip.querySelector('.p-title').textContent=account.name+' · '+anchor.dataset.resetLabel;
+    resetTooltip.querySelector('.p-date').textContent=exact(Number(anchor.dataset.reset))+' · '+label('timezone');
+    hover={anchor,panel:resetTooltip};
+    positionPopup(resetTooltip,anchor);
+    return;
+  }
   if(hover?.anchor!==anchor){
     closePopup();
-    hover={anchor,account:rowFor(anchor.dataset.account),index:Number(anchor.dataset.card??anchor.dataset.expiryPin)};
+    hover={anchor,panel:popup,account:rowFor(anchor.dataset.account),index:Number(anchor.dataset.card??anchor.dataset.expiryPin)};
   }
   const {account,index}=hover;
   const sim=scenarios.get(account.id).get(index);
@@ -632,11 +665,7 @@ function openPopup(anchor){
   action.classList.toggle('remove',sim!==undefined);
   adjust.hidden=sim===undefined;
   anchor.setAttribute('aria-expanded','true');
-  popup.hidden=false;
-  const rect=anchor.getBoundingClientRect();
-  const x=clamp(rect.left+rect.width/2-popup.offsetWidth/2,8,window.innerWidth-popup.offsetWidth-8);
-  const y=rect.bottom+popup.offsetHeight+7<window.innerHeight?rect.bottom+5:Math.max(8,rect.top-popup.offsetHeight-5);
-  popup.style.left=x+'px';popup.style.top=y+'px';
+  positionPopup(popup,anchor);
 }
 function focusCard(account,index){
   laneParts.get(account.id).cards.querySelector('[data-card="'+index+'"]')?.focus({preventScroll:true});
@@ -734,7 +763,7 @@ renderContent();
 slider.addEventListener('input',()=>{ranges[unit]=Number(slider.value);closePopup();renderRange()});
 document.addEventListener('click',event=>{
   const mode=event.target.closest('[data-unit]');
-  const card=event.target.closest('.expiry-node,.expiry-anchor');
+  const anchor=event.target.closest(popupAnchors);
   const handle=event.target.closest('.use-handle');
   const restore=event.target.closest('[data-restore]');
   const rail=event.target.closest('[data-rail]');
@@ -743,14 +772,14 @@ document.addEventListener('click',event=>{
     document.querySelectorAll('[data-unit]').forEach(button=>button.setAttribute('aria-pressed',String(button===mode)));
     closePopup();renderRange();return;
   }
-  if(card){openPopup(card);return}
+  if(anchor){openPopup(anchor);return}
   if(restore){
     const account=rowFor(restore.dataset.restore);
     scenarios.get(account.id).clear();editing.delete(account.id);closePopup();
     renderCards(account);renderCycle(account);say(account.name+localized(' · 已恢复原始重置时间轴',' · Original reset schedule restored'));return;
   }
-  if(event.target===action&&hover){const {account,index}=hover;toggleCard(account,index);return}
-  if(event.target===adjust&&hover){
+  if(event.target===action&&hover?.panel===popup){const {account,index}=hover;toggleCard(account,index);return}
+  if(event.target===adjust&&hover?.panel===popup){
     const {account,index}=hover;
     if(scenarios.get(account.id).get(index)>end){
       say(localized('请扩大时间范围以调整这张卡的模拟时间。','Extend the time range to adjust this card.'));return;
@@ -768,21 +797,23 @@ document.addEventListener('click',event=>{
     const account=rowFor(rail.dataset.rail),index=editing.get(account.id);
     if(index!==undefined){useAtPointer(event,account,index);say(account.name+localized(' · 模拟使用 ',' · Simulated use ')+exact(scenarios.get(account.id).get(index)))}
   }
-  if(!popup.contains(event.target))closePopup();
+  if(!hover?.panel.contains(event.target))closePopup();
 });
 matrix.addEventListener('pointerover',event=>{
-  const button=event.target.closest('.expiry-node,.expiry-anchor');
-  if(button&&button!==event.relatedTarget?.closest?.('.expiry-node,.expiry-anchor'))openPopup(button);
+  const anchor=event.target.closest(popupAnchors);
+  if(anchor&&anchor!==event.relatedTarget?.closest?.(popupAnchors))openPopup(anchor);
 });
 matrix.addEventListener('pointerout',event=>{
-  const button=event.target.closest('.expiry-node,.expiry-anchor');
-  if(button&&button===hover?.anchor&&!button.contains(event.relatedTarget)&&!popup.contains(event.relatedTarget))deferClose();
+  const anchor=event.target.closest(popupAnchors);
+  if(anchor&&anchor===hover?.anchor&&!anchor.contains(event.relatedTarget)&&!hover.panel.contains(event.relatedTarget))deferClose();
 });
-popup.addEventListener('pointerenter',()=>clearTimeout(closeTimer));
-popup.addEventListener('pointerleave',event=>{if(!hover?.anchor.contains(event.relatedTarget))deferClose()});
-matrix.addEventListener('focusin',event=>{if(event.target.matches('.expiry-node,.expiry-anchor'))openPopup(event.target)});
+for(const panel of [popup,resetTooltip]){
+  panel.addEventListener('pointerenter',()=>clearTimeout(closeTimer));
+  panel.addEventListener('pointerleave',event=>{if(!hover?.anchor.contains(event.relatedTarget))deferClose()});
+}
+matrix.addEventListener('focusin',event=>{if(event.target.matches(popupAnchors))openPopup(event.target)});
 document.addEventListener('focusout',event=>{
-  if(hover&&(event.target===hover.anchor||popup.contains(event.target)))deferClose();
+  if(hover&&(event.target===hover.anchor||hover.panel.contains(event.target)))deferClose();
 });
 matrix.addEventListener('pointerdown',event=>{
   const handle=event.target.closest('.use-handle');
@@ -812,14 +843,19 @@ function stopDrag(event){
 matrix.addEventListener('pointerup',stopDrag);
 matrix.addEventListener('pointercancel',stopDrag);
 document.addEventListener('keydown',event=>{
-  if(event.key==='Escape'&&hover){const anchor=hover.anchor;anchor.focus({preventScroll:true});closePopup();return}
-  if(event.key==='Tab'&&hover&&event.target===hover.anchor&&!event.shiftKey){
+  if(event.key==='Escape'&&hover){
+    if(hover.panel===popup)hover.anchor.focus({preventScroll:true});
+    closePopup();
+    return;
+  }
+  const cardPopup=hover?.panel===popup;
+  if(event.key==='Tab'&&cardPopup&&event.target===hover.anchor&&!event.shiftKey){
     event.preventDefault();(adjust.hidden?action:adjust).focus();return;
   }
-  if(event.key==='Tab'&&hover&&event.target===(adjust.hidden?action:adjust)&&event.shiftKey){
+  if(event.key==='Tab'&&cardPopup&&event.target===(adjust.hidden?action:adjust)&&event.shiftKey){
     event.preventDefault();hover.anchor.focus();return;
   }
-  if(event.key==='Tab'&&hover&&event.target===action&&!event.shiftKey){
+  if(event.key==='Tab'&&cardPopup&&event.target===action&&!event.shiftKey){
     const controls=[...matrix.querySelectorAll('button:not(:disabled):not([tabindex="-1"])')];
     const card=hover.anchor.matches('.expiry-node')?hover.anchor:
       laneParts.get(hover.account.id).cards.querySelector('[data-card="'+hover.index+'"]');
