@@ -97,6 +97,89 @@ final class AccountDetailsReliabilityTests: XCTestCase {
     XCTAssertEqual(renewals, [false, false])
   }
 
+  func testReadOnlyQuotaRestartsAfterExplicitIdentityTimeoutRPC() async throws {
+    let errors = [DetailsFixture.identityTimeoutError, DetailsFixture.error(
+      method: "account/read", code: -32603, message: "workspace routing discovery timed out")]
+    for error in errors {
+      var responses = DetailsFixture.responses
+      responses[2]["errorOnce"] = error["error"]
+      responses[3] = DetailsFixture.rateLimits(details: true)
+      let fixture = try DetailsFixture(responses: responses)
+      defer { fixture.remove() }
+      let account = try fixture.account()
+      let started = ContinuousClock.now
+
+      let snapshots = try await fixture.reader.fetchSnapshots(for: [account])
+
+      XCTAssertEqual(snapshots[account.id]?.usage.weekly.usedPercent, 12)
+      XCTAssertTrue(started.duration(to: .now) < .seconds(5))
+      XCTAssertEqual(try fixture.methods(), [
+        "initialize", "account/login/start", "account/read",
+        "initialize", "account/login/start", "account/read", "account/rateLimits/read",
+        "account/usage/read",
+      ])
+      let renewals = try fixture.events().compactMap { $0["refreshToken"] as? Bool }
+      XCTAssertEqual(renewals, [false, false])
+    }
+  }
+
+  func testExplicitIdentityTimeoutRPCRetryUsesOnlyTimeLeftInOriginalDeadline() async throws {
+    var responses = DetailsFixture.responses
+    responses[2]["errorOnce"] = DetailsFixture.identityTimeoutError["error"]
+    responses[2]["delay"] = 3
+    responses[3] = DetailsFixture.rateLimits(details: true)
+    let fixture = try DetailsFixture(responses: responses)
+    defer { fixture.remove() }
+    let account = try fixture.account()
+    let reader = CodexAppServerQuotaReader(codexBinaryURL: fixture.binary, timeout: .seconds(5))
+
+    let results = await reader.fetchSnapshotResults(for: [account])
+
+    XCTAssertEqual(results[account.id], .failure(.timedOut))
+    XCTAssertEqual(try fixture.methods(), [
+      "initialize", "account/login/start", "account/read",
+      "initialize", "account/login/start", "account/read",
+    ])
+    let renewals = try fixture.events().compactMap { $0["refreshToken"] as? Bool }
+    XCTAssertEqual(renewals, [false, false])
+  }
+
+  func testPermanentIdentityRPCErrorDoesNotRestartReadOnlySession() async throws {
+    let cases: [(Int, String, QuotaReadingError)] = [
+      (-32602, "invalid account/read params", .invalidProtocolResponse),
+      (-32603, "workspace routing discovery unauthorized (401)", .authenticationRejected),
+    ]
+    for (code, message, expected) in cases {
+      let fixture = try DetailsFixture(responses: Array(DetailsFixture.responses.prefix(2)) + [
+        DetailsFixture.error(method: "account/read", code: code, message: message),
+      ])
+      defer { fixture.remove() }
+      let account = try fixture.account()
+
+      let results = await fixture.reader.fetchSnapshotResults(for: [account])
+
+      XCTAssertEqual(results[account.id], .failure(expected))
+      XCTAssertEqual(try fixture.methods(), ["initialize", "account/login/start", "account/read"])
+      let renewals = try fixture.events().compactMap { $0["refreshToken"] as? Bool }
+      XCTAssertEqual(renewals, [false])
+    }
+  }
+
+  func testManagedIdentityTimeoutRPCDoesNotRepeatRenewal() async throws {
+    let fixture = try DetailsFixture(responses: [DetailsFixture.responses[0], DetailsFixture.identityTimeoutError])
+    defer { fixture.remove() }
+
+    do {
+      _ = try await fixture.reader.probeManagedProfile(codexHomePath: fixture.home.path, refreshToken: true)
+      XCTFail("Expected the managed identity timeout to propagate")
+    } catch {
+      XCTAssertEqual(error as? QuotaReadingError, .timedOut)
+    }
+    XCTAssertEqual(try fixture.methods(), ["initialize", "account/read"])
+    let renewals = try fixture.events().compactMap { $0["refreshToken"] as? Bool }
+    XCTAssertEqual(renewals, [true])
+  }
+
   func testSlowIdentityReadStillCompletesInItsFirstSession() async throws {
     var responses = DetailsFixture.responses
     responses[2]["delay"] = 3
@@ -623,6 +706,10 @@ private struct DetailsFixture {
     ["method": method, "error": ["code": code, "message": message]]
   }
 
+  static var identityTimeoutError: [String: Any] {
+    error(method: "account/read", code: -32603, message: "timed out loading ChatGPT account policy")
+  }
+
   static func exitBeforeQuotaReply(once: Bool = false) -> [String: Any] {
     var response = rateLimits(details: true)
     response["exitBeforeReply"] = once ? "once" : "always"
@@ -691,7 +778,10 @@ private struct DetailsFixture {
                   stop()
               if response.get('exitBeforeReply') == 'once' and first_occurrence('exited'):
                   stop()
-              result = {k:v for k,v in response.items() if k in ['result','error']}
+              if response.get('errorOnce') and first_occurrence('error-' + str(index)):
+                  result = {'error':response['errorOnce']}
+              else:
+                  result = {k:v for k,v in response.items() if k in ['result','error']}
           result['id'] = request['id']
           print(json.dumps(result), flush=True)
           if response.get('exitAfterReply'):

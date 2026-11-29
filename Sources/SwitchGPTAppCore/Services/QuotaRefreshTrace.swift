@@ -26,7 +26,8 @@ struct QuotaRefreshTrace: Sendable {
   struct Failure {
     enum Kind: String {
       case requestDeadline, identityAttemptDeadline, responseEOF, pipeWrite, pipePoll, pipeEvent, invalidResult
-      case rpc, transport, http, authentication, cocoa, posix
+      case rpc, transport, accountPolicyTimeout, workspaceRoutingTimeout, tokenUsageTimeout
+      case http, authentication, cocoa, posix
     }
 
     let error: QuotaReadingError?

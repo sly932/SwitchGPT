@@ -449,9 +449,17 @@ private struct CodexAppServerClient: Sendable {
     do {
       do {
         return try runSession(1, deadline: deadline)
-      } catch let error as AppServerPipeFailure {
-        guard case .readOnly = access, error.canRestartReadOnlySession else { throw error }
-        let retryDeadline = error.isIdentityTimeout ? deadline.advanced(by: identityRecoveryBudget) : deadline
+      } catch {
+        guard case .readOnly = access else { throw error }
+        let retryDeadline: ContinuousClock.Instant
+        switch error {
+        case let pipe as AppServerPipeFailure where pipe.canRestartReadOnlySession:
+          retryDeadline = pipe.isIdentityTimeout ? deadline.advanced(by: identityRecoveryBudget) : deadline
+        case let response as AppServerResponseError where response.canRetryIdentityRead:
+          retryDeadline = deadline
+        default:
+          throw error
+        }
         let remaining = ContinuousClock.now.duration(to: retryDeadline)
         guard remaining >= .milliseconds(500) else { throw error }
         // The previous read-only process has been reaped. The new process uses the existing
@@ -813,7 +821,7 @@ private struct CodexAppServerClient: Sendable {
         if let error = response["error"] as? [String: Any] {
           let code = (error["code"] as? NSNumber)?.intValue
           let message = error["message"] as? String ?? ""
-          throw AppServerResponseError(code: code, message: message)
+          throw AppServerResponseError(stage: stage, code: code, message: message)
         }
         guard let result = response["result"] as? [String: Any] else {
           throw AppServerPipeFailure.invalidResult
@@ -868,15 +876,21 @@ private enum AppServerPipeFailure: QuotaRefreshTraceFailure {
 }
 
 private struct AppServerResponseError: QuotaRefreshTraceFailure {
+  let stage: QuotaRefreshTrace.Stage
   let code: Int?
   let httpStatus: Int?
   let authenticationRejected: Bool
   let isTransientQuotaFailure: Bool
   let isTransportFailure: Bool
+  let timeoutKind: QuotaRefreshTrace.Failure.Kind?
 
-  init(code: Int?, message: String) {
+  init(stage: QuotaRefreshTrace.Stage, code: Int?, message: String) {
+    self.stage = stage
     self.code = code
-    httpStatus = message.range(of: #"(?<= failed: )[1-5][0-9]{2}(?= )"#, options: .regularExpression)
+    let routingUnauthorized = stage == .readIdentity && code == -32603
+      && message.localizedCaseInsensitiveContains("workspace routing discovery unauthorized (401)")
+    httpStatus = routingUnauthorized ? 401 : message
+      .range(of: #"(?<= failed: )[1-5][0-9]{2}(?= )"#, options: .regularExpression)
       .flatMap { Int(message[$0]) }
     authenticationRejected = httpStatus == 401
       || message == "codex account authentication required to read rate limits"
@@ -884,12 +898,22 @@ private struct AppServerResponseError: QuotaRefreshTraceFailure {
     isTransportFailure = message.localizedCaseInsensitiveContains("error sending request")
     isTransientQuotaFailure = code == -32603 && !authenticationRejected
       && (httpStatus.map { $0 == 408 || (500...599).contains($0) } ?? isTransportFailure)
+    if code == -32603 && httpStatus == nil && !authenticationRejected {
+      timeoutKind = Self.timeoutKind(stage: stage, message: message)
+    } else {
+      timeoutKind = nil
+    }
+  }
+
+  var canRetryIdentityRead: Bool {
+    stage == .readIdentity && (timeoutKind != nil || isTransientQuotaFailure)
   }
 
   var traceFailure: QuotaRefreshTrace.Failure {
     let kind: QuotaRefreshTrace.Failure.Kind
     if authenticationRejected { kind = .authentication }
     else if httpStatus != nil { kind = .http }
+    else if let timeoutKind { kind = timeoutKind }
     else if isTransportFailure { kind = .transport }
     else { kind = .rpc }
     var failure = QuotaRefreshTrace.Failure(quotaReadingError, kind: kind)
@@ -900,6 +924,7 @@ private struct AppServerResponseError: QuotaRefreshTraceFailure {
 
   var quotaReadingError: QuotaReadingError {
     if authenticationRejected { return .authenticationRejected }
+    if timeoutKind != nil { return .timedOut }
     if isTransientQuotaFailure { return .quotaServiceUnavailable }
     return .invalidProtocolResponse
   }
@@ -908,6 +933,27 @@ private struct AppServerResponseError: QuotaRefreshTraceFailure {
     // Authentication, invalid parameters and unsupported methods require action
     // outside this read. Only retry potentially transient server failures.
     !authenticationRejected && ![-32600, -32601, -32602].contains(code ?? 0)
+  }
+
+  private static func timeoutKind(
+    stage: QuotaRefreshTrace.Stage, message: String
+  ) -> QuotaRefreshTrace.Failure.Kind? {
+    switch stage {
+    case .readIdentity:
+      if message.localizedCaseInsensitiveContains("workspace routing discovery timed out") {
+        return .workspaceRoutingTimeout
+      }
+      if message.localizedCaseInsensitiveContains("timed out loading ChatGPT account policy") {
+        return .accountPolicyTimeout
+      }
+    case .readTokenActivity:
+      if message.localizedCaseInsensitiveContains("token usage profile fetch timed out") {
+        return .tokenUsageTimeout
+      }
+    default:
+      break
+    }
+    return nil
   }
 }
 
