@@ -12,7 +12,8 @@ public struct BackgroundUsageRefresh: Sendable {
   private let accountsRootURL: URL
 
   public init(
-    reader: CodexAppServerQuotaReader = CodexAppServerQuotaReader(timeout: .seconds(20)),
+    reader: CodexAppServerQuotaReader = CodexAppServerQuotaReader(
+      timeout: .seconds(20), allowsIdentityTimeoutRecovery: false),
     stateStore: PreviewStateFileStore = .defaultStore,
     snapshotStore: BackgroundUsageSnapshotStore = .defaultStore,
     credentialSynchronizer: ActiveAccountCredentialSynchronizer = ActiveAccountCredentialSynchronizer()
@@ -32,50 +33,81 @@ public struct BackgroundUsageRefresh: Sendable {
   }
 
   public func run() async throws -> Result {
+    let trace = QuotaRefreshTrace(source: .scheduled)
+    do {
+      return try await run(trace: trace)
+    } catch {
+      trace.event(.batch, .failed, error: error)
+      throw error
+    }
+  }
+
+  private func run(trace: QuotaRefreshTrace) async throws -> Result {
     guard FileManager.default.fileExists(atPath: stateStore.fileURL.path) else {
+      trace.batchStarted(accounts: 0, parallelism: 0)
+      trace.batchFinished(updated: 0, failed: 0)
       return Result(updatedCount: 0, failedCount: 0, renewedCount: 0, renewalFailedCount: 0)
     }
-    let lock = try acquireCredentialLock()
+    let lock = try trace.measure(.lockCredentials) { try acquireCredentialLock() }
     defer { lock.release() }
-    let accounts = try stateStore.load()?.accounts ?? []
+    let accounts = try trace.measure(.loadAccounts) { try stateStore.load()?.accounts ?? [] }
     let refreshedAt = Date()
     let batch = profilesAndCredentials(for: accounts)
+    trace.batchStarted(accounts: batch.profiles.count, parallelism: min(1, batch.profiles.count))
     var snapshots: [AccountID: AccountQuotaSnapshot] = [:]
     var renewedCount = 0
     var renewalFailedCount = 0
-    for profile in batch.profiles {
+    var partialCount = 0
+    for (index, profile) in batch.profiles.enumerated() {
       try Task.checkCancellation()
+      let accountTrace = trace.forAccount(index + 1)
       do {
         let probe: ReadOnlyAccountProbe
+        var renewalNotVerified = false
         if let active = try? Authentication(at: activeAuthenticationURL),
           let expectedIdentity = profile.account.identityHash, active.identities.contains(expectedIdentity)
         {
           if let archived = batch.credentials[profile.account.id], !archived.matchesAccount(active) {
             throw QuotaReadingError.identityMismatch
           }
-          probe = try await reader.probeActiveProfile(authenticationFileURL: activeAuthenticationURL)
+          probe = try await QuotaRefreshTrace.$current.withValue(accountTrace) {
+            try await reader.probeActiveProfile(authenticationFileURL: activeAuthenticationURL)
+          }
         } else if let archived = renewableCredentials(for: profile, in: batch.credentials) {
           let shouldRenew = archived.accessExpiresAt.map {
             $0.timeIntervalSinceNow <= Self.renewalWindow
           } ?? false
-          let result = await refreshManaged(profile, previous: archived, forceRenewal: shouldRenew)
+          let result = await QuotaRefreshTrace.$current.withValue(accountTrace) {
+            await refreshManaged(profile, previous: archived, forceRenewal: shouldRenew)
+          }
           if result.renewed {
             renewedCount += 1
           } else if shouldRenew {
             renewalFailedCount += 1
+            renewalNotVerified = true
           }
           probe = try result.probe.get()
         } else {
-          probe = try await reader.probe(codexHomePath: profile.home.path)
+          probe = try await QuotaRefreshTrace.$current.withValue(accountTrace) {
+            try await reader.probe(codexHomePath: profile.home.path)
+          }
         }
-        snapshots[profile.account.id] = try snapshot(from: probe, for: profile)
+        let snapshot = try accountTrace.measure(.verifyIdentity) {
+          try self.snapshot(from: probe, for: profile)
+        }
+        snapshots[profile.account.id] = snapshot
+        if snapshot.usage.hasUnavailableDetails || renewalNotVerified { partialCount += 1 }
       } catch {
-        // The scheduled command reports counts only. Errors may contain private account data.
+        accountTrace.event(.scheduledProfile, .failed, error: error)
       }
     }
-    try snapshotStore.save(snapshots, for: accounts, refreshedAt: refreshedAt)
+    try trace.measure(.saveSnapshots) {
+      try snapshotStore.save(snapshots, for: accounts, refreshedAt: refreshedAt)
+    }
+    let failedCount = batch.profiles.count - snapshots.count
+    trace.batchFinished(updated: snapshots.count, failed: failedCount, partial: partialCount)
     return Result(
-      updatedCount: snapshots.count, failedCount: batch.profiles.count - snapshots.count,
+      updatedCount: snapshots.count, failedCount: failedCount,
       renewedCount: renewedCount, renewalFailedCount: renewalFailedCount)
   }
 
@@ -149,9 +181,18 @@ public struct BackgroundUsageRefresh: Sendable {
     } catch {
       attempt = .failure(error)
     }
+    let trace = QuotaRefreshTrace.current
+    let checkStart = ContinuousClock.now
+    trace?.event(.checkRenewal, .started)
     guard let saved = try? Authentication(at: profile.authenticationURL), saved.matchesAccount(previous)
-    else { return (.failure(QuotaReadingError.identityMismatch), false) }
-    return (attempt, saved.renewed(since: previous))
+    else {
+      let error = QuotaReadingError.identityMismatch
+      trace?.event(.checkRenewal, .failed, since: checkStart, error: error)
+      return (.failure(error), false)
+    }
+    let renewed = saved.renewed(since: previous)
+    trace?.event(.checkRenewal, renewed ? .succeeded : forceRenewal ? .failed : .unavailable, since: checkStart)
+    return (attempt, renewed)
   }
 
   private func snapshot(from probe: ReadOnlyAccountProbe, for profile: Profile) throws -> AccountQuotaSnapshot {

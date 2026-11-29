@@ -10,17 +10,21 @@ public struct CodexAppServerQuotaReader: QuotaReading, ReadOnlyAccountProbing, S
   public let timeout: Duration
   private let configuredCodexBinaryURL: URL?
   private let desktopApplicationURL: URL
+  private let identityRecoveryBudget: Duration
 
   public init(
     codexBinaryURL: URL? = nil,
     timeout: Duration = .seconds(60),
     includeTokenActivity: Bool = true,
-    desktopApplicationURL: URL = BundledCodexExecutable.defaultApplicationURL
+    desktopApplicationURL: URL = BundledCodexExecutable.defaultApplicationURL,
+    allowsIdentityTimeoutRecovery: Bool = true
   ) {
     self.configuredCodexBinaryURL = codexBinaryURL?.standardizedFileURL
     self.desktopApplicationURL = desktopApplicationURL.standardizedFileURL
     self.includeTokenActivity = includeTokenActivity
     self.timeout = timeout
+    self.identityRecoveryBudget = allowsIdentityTimeoutRecovery && timeout >= .seconds(5)
+      ? min(timeout / 2, .seconds(15)) : .zero
   }
 
   public func fetchSnapshots(for accounts: [AccountRecord]) async throws
@@ -39,9 +43,9 @@ public struct CodexAppServerQuotaReader: QuotaReading, ReadOnlyAccountProbing, S
   public func fetchSnapshotResults(for accounts: [AccountRecord]) async
     -> [AccountID: AccountQuotaResult]
   {
-    let realAccounts = accounts.compactMap { account -> (AccountID, String)? in
+    let realAccounts = accounts.enumerated().compactMap { index, account -> (Int, AccountRecord, String)? in
       guard case .codexHome(let path) = account.source else { return nil }
-      return (account.id, path)
+      return (index + 1, account, path)
     }
 
     guard !realAccounts.isEmpty else {
@@ -49,84 +53,91 @@ public struct CodexAppServerQuotaReader: QuotaReading, ReadOnlyAccountProbing, S
     }
 
     let codexBinaryURL = self.codexBinaryURL
-    return await withTaskGroup(
+    let inherited = QuotaRefreshTrace.current
+    let batch = inherited ?? QuotaRefreshTrace(source: .directProbe)
+    if inherited == nil { batch.batchStarted(accounts: realAccounts.count, parallelism: 4) }
+    let results = await withTaskGroup(
       of: (AccountID, AccountQuotaResult).self,
       returning: [AccountID: AccountQuotaResult].self
     ) { group in
       // Each account starts its own app-server and several network reads. Bound the
       // fan-out so adding accounts does not overwhelm the local server or service.
       var pendingAccounts = realAccounts.makeIterator()
-      func enqueue(_ accountID: AccountID, _ path: String) {
+      func enqueue(_ slot: Int, _ account: AccountRecord, _ path: String) {
+        let trace = batch.accountSlot == 0 ? batch.forAccount(slot) : batch
         group.addTask {
           do {
-            let snapshot = try await Self.readSnapshot(
-              from: path,
-              binaryURL: codexBinaryURL,
-              timeout: timeout,
-              includeTokenActivity: includeTokenActivity
-            )
-            guard let account = accounts.first(where: { $0.id == accountID }),
-              let expectedIdentityHash = account.identityHash
-            else {
-              return (accountID, .failure(.identityNotPinned))
+            let quota = try await trace.measureAccount(budget: timeout) {
+              let snapshot = try await Self.readSnapshot(
+                from: path, binaryURL: codexBinaryURL, timeout: timeout,
+                includeTokenActivity: includeTokenActivity, identityRecoveryBudget: identityRecoveryBudget,
+                trace: trace)
+              return try trace.measure(.verifyIdentity) {
+                guard let expectedIdentityHash = account.identityHash else {
+                  throw QuotaReadingError.identityNotPinned
+                }
+                guard snapshot.identityHash == expectedIdentityHash
+                  || PinnedAuthenticationIdentityReader.identityHashes(forEmail: snapshot.email)
+                    .contains(expectedIdentityHash)
+                else {
+                  throw QuotaReadingError.identityMismatch
+                }
+                return AccountQuotaSnapshot(
+                  email: snapshot.email, planName: snapshot.planName, usage: snapshot.usage)
+              }
             }
-            guard snapshot.identityHash == expectedIdentityHash
-              || PinnedAuthenticationIdentityReader.identityHashes(forEmail: snapshot.email)
-                .contains(expectedIdentityHash)
-            else {
-              return (accountID, .failure(.identityMismatch))
-            }
-            return (
-              accountID,
-              .success(
-                AccountQuotaSnapshot(
-                  email: snapshot.email,
-                  planName: snapshot.planName,
-                  usage: snapshot.usage
-                )
-              )
-            )
+            return (account.id, .success(quota))
           } catch let error as QuotaReadingError {
-            return (accountID, .failure(error))
+            return (account.id, .failure(error))
           } catch {
-            return (accountID, .failure(.invalidProtocolResponse))
+            return (account.id, .failure(.invalidProtocolResponse))
           }
         }
       }
 
       for _ in 0..<min(4, realAccounts.count) {
-        if let (accountID, path) = pendingAccounts.next() {
-          enqueue(accountID, path)
+        if let (slot, account, path) = pendingAccounts.next() {
+          enqueue(slot, account, path)
         }
       }
 
       var result: [AccountID: AccountQuotaResult] = [:]
       for await (accountID, attempt) in group {
         result[accountID] = attempt
-        if let (nextAccountID, path) = pendingAccounts.next() {
-          enqueue(nextAccountID, path)
+        if let (slot, account, path) = pendingAccounts.next() {
+          enqueue(slot, account, path)
         }
       }
       return result
     }
+    if inherited == nil {
+      let updated = results.values.filter { (try? $0.get()) != nil }.count
+      batch.batchFinished(updated: updated, failed: results.count - updated)
+    }
+    return results
   }
 
   public func probe(codexHomePath: String) async throws -> ReadOnlyAccountProbe {
-    let snapshot = try await Self.readSnapshot(
-      from: codexHomePath,
-      binaryURL: codexBinaryURL,
-      timeout: timeout,
-      includeTokenActivity: includeTokenActivity
-    )
-    return snapshot.probe
+    let trace = Self.probeTrace
+    return try await trace.measureAccount(budget: timeout) {
+      try await Self.readSnapshot(
+        from: codexHomePath, binaryURL: codexBinaryURL, timeout: timeout,
+        includeTokenActivity: includeTokenActivity, identityRecoveryBudget: identityRecoveryBudget,
+        trace: trace).probe
+    }
   }
 
   public func probeActiveProfile(authenticationFileURL: URL) async throws -> ReadOnlyAccountProbe {
-    let authentication = try ReadOnlyAccountAuthentication(authenticationFileURL: authenticationFileURL)
-    return try await Self.readOnlySnapshot(
-      authentication: authentication, binaryURL: codexBinaryURL, timeout: timeout,
-      includeTokenActivity: includeTokenActivity
-    ).probe
+    let trace = Self.probeTrace
+    return try await trace.measureAccount(budget: timeout) {
+      let authentication = try trace.measure(.prepareCredentials) {
+        try ReadOnlyAccountAuthentication(authenticationFileURL: authenticationFileURL)
+      }
+      return try await Self.readOnlySnapshot(
+        authentication: authentication, binaryURL: codexBinaryURL, timeout: timeout,
+        includeTokenActivity: includeTokenActivity, identityRecoveryBudget: identityRecoveryBudget,
+        trace: trace).probe
+    }
   }
 
   /// The caller owns the account lock and has verified that this is the inactive
@@ -134,47 +145,60 @@ public struct CodexAppServerQuotaReader: QuotaReading, ReadOnlyAccountProbing, S
   func probeManagedProfile(codexHomePath: String, refreshToken: Bool) async throws
     -> ReadOnlyAccountProbe
   {
-    let profileURL = URL(fileURLWithPath: codexHomePath).standardizedFileURL
-    let entries = try FileManager.default.contentsOfDirectory(atPath: profileURL.path)
-    guard !entries.contains("config.toml"), !entries.contains(".codex") else {
-      throw QuotaReadingError.invalidHomePath
+    let trace = Self.probeTrace
+    return try await trace.measureAccount(budget: timeout) {
+      let profileURL = try trace.measure(.prepareCredentials) {
+        let url = URL(fileURLWithPath: codexHomePath).standardizedFileURL
+        let entries = try FileManager.default.contentsOfDirectory(atPath: url.path)
+        guard !entries.contains("config.toml"), !entries.contains(".codex") else {
+          throw QuotaReadingError.invalidHomePath
+        }
+        return url
+      }
+      let client = CodexAppServerClient(
+        binaryURL: codexBinaryURL, codexHome: profileURL, timeout: timeout,
+        includeTokenActivity: includeTokenActivity, access: .managed(refreshToken: refreshToken),
+        identityRecoveryBudget: .zero, trace: trace)
+      return try await Task.detached(priority: .utility) { try client.readSnapshot().probe }.value
     }
-    let client = CodexAppServerClient(
-      binaryURL: codexBinaryURL, codexHome: profileURL, timeout: timeout,
-      includeTokenActivity: includeTokenActivity, access: .managed(refreshToken: refreshToken)
-    )
-    return try await Task.detached(priority: .utility) { try client.readSnapshot().probe }.value
+  }
+
+  private static var probeTrace: QuotaRefreshTrace {
+    QuotaRefreshTrace.current ?? QuotaRefreshTrace(source: .directProbe).forAccount(1)
   }
 
   private static func readSnapshot(
-    from path: String, binaryURL: URL, timeout: Duration, includeTokenActivity: Bool
+    from path: String, binaryURL: URL, timeout: Duration, includeTokenActivity: Bool,
+    identityRecoveryBudget: Duration, trace: QuotaRefreshTrace
   )
     async throws -> ReadOnlyQuotaSnapshot
   {
     let home = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
     let activeHome = FileManager.default.homeDirectoryForCurrentUser
       .appendingPathComponent(".codex", isDirectory: true).standardizedFileURL
-    let authentication = try home == activeHome
-      ? ReadOnlyAccountAuthentication(authenticationFileURL: home.appendingPathComponent("auth.json"))
-      : ReadOnlyAccountAuthentication(sourcePath: path)
+    let authentication = try trace.measure(.prepareCredentials) {
+      try home == activeHome
+        ? ReadOnlyAccountAuthentication(authenticationFileURL: home.appendingPathComponent("auth.json"))
+        : ReadOnlyAccountAuthentication(sourcePath: path)
+    }
     return try await readOnlySnapshot(
       authentication: authentication, binaryURL: binaryURL, timeout: timeout,
-      includeTokenActivity: includeTokenActivity
+      includeTokenActivity: includeTokenActivity, identityRecoveryBudget: identityRecoveryBudget,
+      trace: trace
     )
   }
 
   private static func readOnlySnapshot(
     authentication: ReadOnlyAccountAuthentication, binaryURL: URL, timeout: Duration,
-    includeTokenActivity: Bool
+    includeTokenActivity: Bool, identityRecoveryBudget: Duration, trace: QuotaRefreshTrace
   ) async throws -> ReadOnlyQuotaSnapshot {
     let fileManager = FileManager.default
     let stagedHome = fileManager.temporaryDirectory
       .appendingPathComponent("switchgpt-readonly-" + UUID().uuidString, isDirectory: true)
-    try fileManager.createDirectory(
-      at: stagedHome,
-      withIntermediateDirectories: false,
-      attributes: [.posixPermissions: 0o700]
-    )
+    try trace.measure(.prepareSession) {
+      try fileManager.createDirectory(
+        at: stagedHome, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    }
     defer { try? fileManager.removeItem(at: stagedHome) }
 
     return try await Task.detached(priority: .utility) {
@@ -183,7 +207,7 @@ public struct CodexAppServerQuotaReader: QuotaReading, ReadOnlyAccountProbing, S
         codexHome: stagedHome,
         timeout: timeout,
         includeTokenActivity: includeTokenActivity,
-        access: .readOnly(authentication)
+        access: .readOnly(authentication), identityRecoveryBudget: identityRecoveryBudget, trace: trace
       )
       return try client.readSnapshot()
     }.value
@@ -402,6 +426,14 @@ private struct CodexAppServerClient: Sendable {
       if case .managed(let refreshToken) = self { return refreshToken }
       return false
     }
+
+    var traceAccess: QuotaRefreshTrace.Access {
+      switch self {
+      case .readOnly: .readOnly
+      case .managed(refreshToken: true): .managedRenewal
+      case .managed(refreshToken: false): .managed
+      }
+    }
   }
 
   let binaryURL: URL
@@ -409,9 +441,47 @@ private struct CodexAppServerClient: Sendable {
   let timeout: Duration
   let includeTokenActivity: Bool
   let access: Access
+  let identityRecoveryBudget: Duration
+  let trace: QuotaRefreshTrace
 
   func readSnapshot() throws -> ReadOnlyQuotaSnapshot {
+    let deadline = ContinuousClock.now.advanced(by: timeout)
+    do {
+      do {
+        return try runSession(1, deadline: deadline)
+      } catch let error as AppServerPipeFailure {
+        guard case .readOnly = access, error.canRestartReadOnlySession else { throw error }
+        let retryDeadline = error.isIdentityTimeout ? deadline.advanced(by: identityRecoveryBudget) : deadline
+        let remaining = ContinuousClock.now.duration(to: retryDeadline)
+        guard remaining >= .milliseconds(500) else { throw error }
+        // The previous read-only process has been reaped. The new process uses the existing
+        // access token. Only an initial identity timeout can use the separate recovery budget.
+        trace.forSession(2, access: access.traceAccess).event(.session, .retrying, budget: remaining, error: error)
+        return try runSession(2, deadline: retryDeadline)
+      }
+    } catch let error as AppServerResponseError {
+      throw error.quotaReadingError
+    } catch let error as AppServerPipeFailure {
+      throw error.quotaReadingError
+    }
+  }
+
+  private func runSession(_ attempt: Int, deadline: ContinuousClock.Instant) throws -> ReadOnlyQuotaSnapshot {
+    let trace = trace.forSession(attempt, access: access.traceAccess)
+    let client = Self(binaryURL: binaryURL, codexHome: codexHome, timeout: timeout,
+                      includeTokenActivity: includeTokenActivity, access: access,
+                      identityRecoveryBudget: identityRecoveryBudget, trace: trace)
+    return try trace.measure(.session) {
+      try client.exchange(deadline: deadline, identifyIdentityTimeout: attempt == 1 && identityRecoveryBudget > .zero)
+    }
+  }
+
+  private func exchange(deadline: ContinuousClock.Instant, identifyIdentityTimeout: Bool) throws
+    -> ReadOnlyQuotaSnapshot
+  {
+    guard ContinuousClock.now < deadline else { throw AppServerPipeFailure.deadline }
     guard FileManager.default.isExecutableFile(atPath: binaryURL.path) else {
+      trace.event(.launchProcess, .failed, error: QuotaReadingError.missingCodexBinary)
       throw QuotaReadingError.missingCodexBinary
     }
 
@@ -443,6 +513,7 @@ private struct CodexAppServerClient: Sendable {
     guard writeFlags >= 0, fcntl(writeFD, F_SETFL, writeFlags | O_NONBLOCK) == 0,
       fcntl(writeFD, F_SETNOSIGPIPE, 1) == 0
     else {
+      trace.event(.launchProcess, .failed, error: AppServerPipeFailure.write(errno))
       throw QuotaReadingError.processLaunchFailed
     }
     process.standardInput = input
@@ -450,13 +521,13 @@ private struct CodexAppServerClient: Sendable {
     process.standardError = FileHandle.nullDevice
 
     do {
-      try process.run()
+      try trace.measure(.launchProcess) { try process.run() }
     } catch {
       throw QuotaReadingError.processLaunchFailed
     }
 
-    let deadline = ContinuousClock.now.advanced(by: timeout)
-    let dispatchDeadline = DispatchTime.now() + timeout.timeInterval
+    let timeRemaining = max(0, ContinuousClock.now.duration(to: deadline).timeInterval)
+    let dispatchDeadline = DispatchTime.now() + timeRemaining
     let timeoutItem = DispatchWorkItem {
       if process.isRunning {
         process.terminate()
@@ -477,27 +548,35 @@ private struct CodexAppServerClient: Sendable {
     )
 
     defer {
+      let stopStartedAt = ContinuousClock.now
+      let stopKill = DispatchWorkItem {
+        if process.isRunning {
+          _ = kill(process.processIdentifier, SIGKILL)
+        }
+      }
       if process.isRunning {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(1), execute: stopKill)
         process.terminate()
       }
       process.waitUntilExit()
+      stopKill.cancel()
       timeoutItem.cancel()
       killItem.cancel()
+      trace.processStopped(since: stopStartedAt, status: process.terminationStatus,
+                           signaled: process.terminationReason == .uncaughtSignal)
     }
 
-    do {
-      return try requestSnapshot(input: input, output: output, deadline: deadline)
-    } catch let error as AppServerResponseError {
-      throw error.quotaReadingError
-    }
+    return try requestSnapshot(input: input, output: output, deadline: deadline,
+                               identifyIdentityTimeout: identifyIdentityTimeout)
   }
 
-  private func requestSnapshot(input: Pipe, output: Pipe, deadline: ContinuousClock.Instant) throws
-    -> ReadOnlyQuotaSnapshot
+  private func requestSnapshot(
+    input: Pipe, output: Pipe, deadline: ContinuousClock.Instant, identifyIdentityTimeout: Bool
+  ) throws -> ReadOnlyQuotaSnapshot
   {
     var nextID = 1
     _ = try request(
-      method: "initialize",
+      .initialize, method: "initialize",
       params: [
         "clientInfo": [
           "name": "switchgpt-read-only",
@@ -510,7 +589,9 @@ private struct CodexAppServerClient: Sendable {
       output: output,
       nextID: &nextID, deadline: deadline
     )
-    try sendNotification(method: "initialized", input: input, deadline: deadline)
+    try trace.measure(.notifyInitialized) {
+      try sendNotification(method: "initialized", input: input, deadline: deadline)
+    }
     if case .readOnly(let authentication) = access {
       var params: [String: Any] = [
         "type": "chatgptAuthTokens",
@@ -519,35 +600,38 @@ private struct CodexAppServerClient: Sendable {
       ]
       if let planType = authentication.planType { params["chatgptPlanType"] = planType }
       let loginData = try request(
-        method: "account/login/start", params: params, input: input, output: output,
+        .stageSignIn, method: "account/login/start", params: params, input: input, output: output,
         nextID: &nextID, deadline: deadline
       )
-      guard let login = try? JSONSerialization.jsonObject(with: loginData) as? [String: Any],
-        login["type"] as? String == "chatgptAuthTokens"
-      else {
-        throw QuotaReadingError.invalidProtocolResponse
+      try trace.measure(.decodeSignIn) {
+        guard let login = try? JSONSerialization.jsonObject(with: loginData) as? [String: Any],
+          login["type"] as? String == "chatgptAuthTokens"
+        else {
+          throw QuotaReadingError.invalidProtocolResponse
+        }
       }
     }
     let accountData = try request(
-      method: "account/read",
+      .readIdentity, method: "account/read",
       params: ["refreshToken": access.refreshToken],
       input: input,
       output: output,
-      nextID: &nextID, deadline: deadline
+      nextID: &nextID, deadline: deadline, identifyIdentityTimeout: identifyIdentityTimeout
     )
-    let accountMetadata: CodexAccountMetadata
-    switch access {
-    case .readOnly(let authentication):
-      accountMetadata = try authentication.accountMetadata(from: accountData)
-    case .managed:
-      accountMetadata = try CodexAccountDecoder.decode(from: accountData)
+    let accountMetadata = try trace.measure(.decodeIdentity) {
+      switch access {
+      case .readOnly(let authentication):
+        return try authentication.accountMetadata(from: accountData)
+      case .managed:
+        return try CodexAccountDecoder.decode(from: accountData)
+      }
     }
     let rateLimitsData = try readRequiredRateLimits(
       input: input, output: output, nextID: &nextID, deadline: deadline)
-    var quotaUsage = try CodexRateLimitDecoder.decodeUsage(from: rateLimitsData)
-    var planName = try CodexRateLimitDecoder.decodePlanName(
-      from: rateLimitsData, fallback: accountMetadata.planName
-    )
+    var (quotaUsage, planName) = try trace.measure(.decodeQuota) {
+      try (CodexRateLimitDecoder.decodeUsage(from: rateLimitsData),
+           CodexRateLimitDecoder.decodePlanName(from: rateLimitsData, fallback: accountMetadata.planName))
+    }
     // Token activity is optional on older app-server builds and can be unavailable
     // independently of rate limits. Keep the valid quota snapshot in that case.
     let tokenActivity: AccountTokenActivity?
@@ -561,18 +645,19 @@ private struct CodexAppServerClient: Sendable {
     // A count-only response means the separate detail lookup did not return rows.
     // Retry it once after token activity, within the original account deadline.
     // Never replace a valid snapshot with an error or reuse saved expiration data.
-    if let resetCredits = quotaUsage.resetCredits,
-      resetCredits.availableCount > 0, resetCredits.credits == nil,
-      ContinuousClock.now < deadline,
-      let retriedData = try? request(
-        method: "account/rateLimits/read", params: NSNull(),
+    if let resetCredits = quotaUsage.resetCredits, resetCredits.availableCount > 0, resetCredits.credits == nil {
+      if ContinuousClock.now < deadline, let retriedData = try? request(
+        .readResetDetails, method: "account/rateLimits/read", params: NSNull(),
         input: input, output: output, nextID: &nextID, deadline: deadline),
-      let retriedUsage = try? CodexRateLimitDecoder.decodeUsage(from: retriedData),
-      retriedUsage.resetCredits != nil
-    {
-      quotaUsage = retriedUsage
-      planName = (try? CodexRateLimitDecoder.decodePlanName(
-        from: retriedData, fallback: planName)) ?? planName
+        let retriedUsage = try? trace.measure(.decodeResetDetails, {
+          try CodexRateLimitDecoder.decodeUsage(from: retriedData)
+        }), retriedUsage.resetCredits != nil
+      {
+        quotaUsage = retriedUsage
+        planName = (try? CodexRateLimitDecoder.decodePlanName(
+          from: retriedData, fallback: planName)) ?? planName
+      }
+      if quotaUsage.resetCredits?.credits == nil { trace.event(.readResetDetails, .unavailable) }
     }
     return ReadOnlyQuotaSnapshot(
       identityHash: accountMetadata.identityHash,
@@ -587,33 +672,36 @@ private struct CodexAppServerClient: Sendable {
   ) throws -> Data {
     do {
       return try request(
-        method: "account/rateLimits/read", params: NSNull(), input: input, output: output,
+        .readQuota, method: "account/rateLimits/read", params: NSNull(), input: input, output: output,
         nextID: &nextID, deadline: deadline)
     } catch let error as AppServerResponseError
       where error.isTransientQuotaFailure && ContinuousClock.now < deadline
     {
       // Retry the read in the same session. account/read may already have renewed a managed login.
+      trace.event(.readQuota, .retrying, attempt: 2, error: error)
       return try request(
-        method: "account/rateLimits/read", params: NSNull(), input: input, output: output,
-        nextID: &nextID, deadline: deadline)
+        .readQuota, method: "account/rateLimits/read", params: NSNull(), input: input, output: output,
+        nextID: &nextID, deadline: deadline, attempt: 2)
     }
   }
 
   private func readTokenActivity(
     input: Pipe, output: Pipe, nextID: inout Int, deadline: ContinuousClock.Instant
   ) -> AccountTokenActivity? {
-    for attempt in 0..<2 {
+    for attempt in 1...2 {
       do {
-        return try CodexTokenActivityDecoder.decode(from: request(
-          method: "account/usage/read", params: NSNull(),
-          input: input, output: output, nextID: &nextID, deadline: deadline))
+        let data = try request(.readTokenActivity, method: "account/usage/read", params: NSNull(),
+                               input: input, output: output, nextID: &nextID, deadline: deadline,
+                               attempt: attempt)
+        return try trace.measure(.decodeTokenActivity, attempt: attempt) {
+          try CodexTokenActivityDecoder.decode(from: data)
+        }
       } catch let error as AppServerResponseError
-        where attempt == 0 && error.isRetryable && ContinuousClock.now < deadline
+        where attempt == 1 && error.isRetryable && ContinuousClock.now < deadline
       {
+        trace.event(.readTokenActivity, .retrying, attempt: 2, error: error)
         continue
       } catch {
-        // Do not log upstream messages, which can contain account or credential data.
-        NSLog("[SwitchGPT/quota] token activity unavailable")
         return nil
       }
     }
@@ -636,7 +724,7 @@ private struct CodexAppServerClient: Sendable {
         try waitForPipe(fd, event: Int16(POLLOUT), deadline: deadline)
         let count = Darwin.write(fd, start.advanced(by: offset), bytes.count - offset)
         if count < 0, errno == EINTR || errno == EAGAIN { continue }
-        guard count > 0 else { throw QuotaReadingError.invalidProtocolResponse }
+        guard count > 0 else { throw AppServerPipeFailure.write(count < 0 ? errno : 0) }
         offset += count
       }
     }
@@ -645,42 +733,66 @@ private struct CodexAppServerClient: Sendable {
   private func waitForPipe(_ fd: Int32, event: Int16, deadline: ContinuousClock.Instant) throws {
     while true {
       let remaining = ContinuousClock.now.duration(to: deadline).timeInterval
-      guard remaining > 0 else { throw QuotaReadingError.timedOut }
+      guard remaining > 0 else { throw AppServerPipeFailure.deadline }
       let milliseconds = min(ceil(remaining * 1_000), Double(Int32.max))
       var descriptor = pollfd(fd: fd, events: event, revents: 0)
       let ready = poll(&descriptor, 1, Int32(milliseconds))
       if ready < 0, errno == EINTR { continue }
-      if ready == 0 { throw QuotaReadingError.timedOut }
-      guard ready > 0, descriptor.revents & (event | Int16(POLLHUP)) != 0 else {
-        throw QuotaReadingError.invalidProtocolResponse
+      if ready == 0 { throw AppServerPipeFailure.deadline }
+      if ready < 0 { throw AppServerPipeFailure.poll(errno) }
+      guard descriptor.revents & (event | Int16(POLLHUP)) != 0 else {
+        throw AppServerPipeFailure.event(descriptor.revents)
       }
       return
     }
   }
 
   private func request(
+    _ stage: QuotaRefreshTrace.Stage,
     method: String,
     params: Any,
     input: Pipe,
     output: Pipe,
     nextID: inout Int,
-    deadline: ContinuousClock.Instant
+    deadline: ContinuousClock.Instant,
+    attempt: Int = 1,
+    identifyIdentityTimeout: Bool = false
   ) throws -> Data {
-    guard ContinuousClock.now < deadline else { throw QuotaReadingError.timedOut }
     let requestID = nextID
     nextID += 1
-    let message: [String: Any] = ["id": requestID, "method": method, "params": params]
-    let encoded = try JSONSerialization.data(withJSONObject: message)
-    try writeLine(encoded, input: input, deadline: deadline)
+    return try trace.measure(stage, attempt: attempt) {
+      do {
+        guard ContinuousClock.now < deadline else { throw AppServerPipeFailure.deadline }
+        let message: [String: Any] = ["id": requestID, "method": method, "params": params]
+        let encoded = try JSONSerialization.data(withJSONObject: message)
+        try writeLine(encoded, input: input, deadline: deadline)
+        return try receiveResponse(requestID: requestID, output: output, deadline: deadline,
+                                   stage: stage, attempt: attempt)
+      } catch AppServerPipeFailure.deadline where identifyIdentityTimeout {
+        throw AppServerPipeFailure.identityAttemptDeadline
+      } catch let error as AppServerPipeFailure
+        where identifyIdentityTimeout && error.canRestartReadOnlySession && ContinuousClock.now >= deadline
+      {
+        throw AppServerPipeFailure.identityAttemptDeadline
+      }
+    }
+  }
 
+  private func receiveResponse(
+    requestID: Int, output: Pipe, deadline: ContinuousClock.Instant,
+    stage: QuotaRefreshTrace.Stage, attempt: Int
+  ) throws -> Data {
     var buffer = Data()
+    var malformed = 0
+    var otherResponseID = 0
+    defer { trace.ignoredFrames(stage, attempt: attempt, malformed: malformed, otherResponseID: otherResponseID) }
     while true {
       // A descendant can inherit stdout even after the app-server exits.
       // Wait for data only until the account deadline.
       try waitForPipe(output.fileHandleForReading.fileDescriptor, event: Int16(POLLIN), deadline: deadline)
       let chunk = output.fileHandleForReading.availableData
       if chunk.isEmpty {
-        throw QuotaReadingError.timedOut
+        throw AppServerPipeFailure.responseEOF
       }
       buffer.append(chunk)
 
@@ -688,11 +800,13 @@ private struct CodexAppServerClient: Sendable {
         let line = buffer.prefix(upTo: newline)
         buffer.removeSubrange(...newline)
         guard !line.isEmpty else { continue }
-        guard let object = try? JSONSerialization.jsonObject(with: Data(line)),
-          let response = object as? [String: Any],
-          let responseID = response["id"] as? NSNumber,
-          responseID.intValue == requestID
-        else {
+        guard let response = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any] else {
+          malformed += 1
+          continue
+        }
+        guard let responseID = response["id"] as? NSNumber else { continue }
+        guard responseID.intValue == requestID else {
+          otherResponseID += 1
           continue
         }
 
@@ -701,8 +815,8 @@ private struct CodexAppServerClient: Sendable {
           let message = error["message"] as? String ?? ""
           throw AppServerResponseError(code: code, message: message)
         }
-        guard let result = response["result"] else {
-          throw QuotaReadingError.invalidProtocolResponse
+        guard let result = response["result"] as? [String: Any] else {
+          throw AppServerPipeFailure.invalidResult
         }
         return try JSONSerialization.data(withJSONObject: result)
       }
@@ -710,21 +824,78 @@ private struct CodexAppServerClient: Sendable {
   }
 }
 
-private struct AppServerResponseError: Error {
+private enum AppServerPipeFailure: QuotaRefreshTraceFailure {
+  case deadline, identityAttemptDeadline, responseEOF, write(Int32), poll(Int32), event(Int16), invalidResult
+
+  var canRestartReadOnlySession: Bool {
+    switch self {
+    case .identityAttemptDeadline, .responseEOF: true
+    case .write(let code): code == EPIPE
+    case .event(let flags): flags & Int16(POLLHUP | POLLERR) != 0
+    case .deadline, .poll, .invalidResult: false
+    }
+  }
+
+  var isIdentityTimeout: Bool {
+    if case .identityAttemptDeadline = self { return true }
+    return false
+  }
+
+  var quotaReadingError: QuotaReadingError {
+    switch self {
+    case .deadline, .identityAttemptDeadline, .responseEOF: .timedOut
+    case .write, .poll, .event, .invalidResult: .invalidProtocolResponse
+    }
+  }
+
+  var traceFailure: QuotaRefreshTrace.Failure {
+    switch self {
+    case .deadline: .init(quotaReadingError, kind: .requestDeadline)
+    case .identityAttemptDeadline: .init(quotaReadingError, kind: .identityAttemptDeadline)
+    case .responseEOF: .init(quotaReadingError, kind: .responseEOF)
+    case .invalidResult: .init(quotaReadingError, kind: .invalidResult)
+    case .write(let code): systemFailure(.pipeWrite, code: Int(code))
+    case .poll(let code): systemFailure(.pipePoll, code: Int(code))
+    case .event(let flags): systemFailure(.pipeEvent, code: Int(flags))
+    }
+  }
+
+  private func systemFailure(_ kind: QuotaRefreshTrace.Failure.Kind, code: Int) -> QuotaRefreshTrace.Failure {
+    var failure = QuotaRefreshTrace.Failure(quotaReadingError, kind: kind)
+    failure.systemCode = code
+    return failure
+  }
+}
+
+private struct AppServerResponseError: QuotaRefreshTraceFailure {
   let code: Int?
+  let httpStatus: Int?
   let authenticationRejected: Bool
   let isTransientQuotaFailure: Bool
+  let isTransportFailure: Bool
 
   init(code: Int?, message: String) {
     self.code = code
-    let status = message.range(of: #"(?<= failed: )[1-5][0-9]{2}(?= )"#, options: .regularExpression)
+    httpStatus = message.range(of: #"(?<= failed: )[1-5][0-9]{2}(?= )"#, options: .regularExpression)
       .flatMap { Int(message[$0]) }
-    authenticationRejected = status == 401
+    authenticationRejected = httpStatus == 401
       || message == "codex account authentication required to read rate limits"
       || message == "codex account authentication required to read token usage"
+    isTransportFailure = message.localizedCaseInsensitiveContains("error sending request")
     isTransientQuotaFailure = code == -32603 && !authenticationRejected
-      && (status.map { $0 == 408 || (500...599).contains($0) }
-        ?? message.localizedCaseInsensitiveContains("error sending request"))
+      && (httpStatus.map { $0 == 408 || (500...599).contains($0) } ?? isTransportFailure)
+  }
+
+  var traceFailure: QuotaRefreshTrace.Failure {
+    let kind: QuotaRefreshTrace.Failure.Kind
+    if authenticationRejected { kind = .authentication }
+    else if httpStatus != nil { kind = .http }
+    else if isTransportFailure { kind = .transport }
+    else { kind = .rpc }
+    var failure = QuotaRefreshTrace.Failure(quotaReadingError, kind: kind)
+    failure.rpcCode = code
+    failure.httpStatus = httpStatus
+    return failure
   }
 
   var quotaReadingError: QuotaReadingError {

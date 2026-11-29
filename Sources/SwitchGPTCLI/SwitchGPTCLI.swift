@@ -16,6 +16,7 @@ struct SwitchGPTCLI {
                 Use another private preview-state.json (default: SwitchGPT-sly).
       --timeout SECONDS
                 Per-account live timeout, 1–120 (default: 20).
+                Without --timeout, a read-only identity timeout allows one recovery of up to 10 extra seconds.
 
     JSON on stdout. Dates are ISO 8601 UTC; missing fields mean unknown, never zero.
     An account failure is an entry with status=error, not a command failure.
@@ -43,6 +44,7 @@ struct SwitchGPTCLI {
     var cached = false
     var stateStore = PreviewStateFileStore.defaultStore
     var timeout = 20
+    var allowsIdentityTimeoutRecovery = true
     var index = 1
     while index < args.count {
       switch args[index] {
@@ -59,6 +61,7 @@ struct SwitchGPTCLI {
           fail(code: "invalid_arguments", message: "--timeout requires 1–120 seconds.", exitCode: 2)
         }
         timeout = seconds
+        allowsIdentityTimeoutRecovery = false
       default:
         fail(code: "invalid_arguments", message: "Unknown option. Use --help.", exitCode: 2)
       }
@@ -69,7 +72,8 @@ struct SwitchGPTCLI {
       fail(code: "state_unavailable", message: "Cannot read saved accounts. Check the state file and its private permissions.", exitCode: 1)
     }
     let service = AccountReportService(reader: CodexAppServerQuotaReader(
-      timeout: .seconds(timeout), includeTokenActivity: command == "usage"))
+      timeout: .seconds(timeout), includeTokenActivity: command == "usage",
+      allowsIdentityTimeoutRecovery: allowsIdentityTimeoutRecovery))
     let savedAccounts = state?.accounts ?? []
     let accounts = cached && stateStore.fileURL == PreviewStateFileStore.defaultStore.fileURL
       ? ((try? BackgroundUsageSnapshotStore.defaultStore.overlay(on: savedAccounts).accounts)

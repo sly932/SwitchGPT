@@ -358,7 +358,7 @@ public final class SwitchGPTAppStore {
         activity = .success(message: "Current account quota loaded")
       }
     } catch {
-      NSLog("[SwitchGPT/quota] current account bootstrap failed: %@", String(describing: error))
+      NSLog("[SwitchGPT/quota] current account bootstrap failed: %@", AccountReportError.safe(error).code)
       activity = .failure(message: "Could not load the current account quota")
     }
   }
@@ -458,7 +458,7 @@ public final class SwitchGPTAppStore {
     } catch {
       NSLog(
         "[SwitchGPT/account] active account reconciliation failed: %@",
-        String(describing: error)
+        AccountReportError.safe(error).code
       )
     }
   }
@@ -537,13 +537,17 @@ public final class SwitchGPTAppStore {
   public func refresh(reportsActivity: Bool = true) async {
     guard !activity.isBusy, !accounts.isEmpty else { return }
 
+    let trace = QuotaRefreshTrace(source: reportsActivity ? .dashboard : .dashboardBackground)
+    trace.batchStarted(accounts: accounts.count, parallelism: min(4, accounts.count))
     let requestedAccounts = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
     let startedAt = Date()
     if reportsActivity {
       activity = .refreshing
     }
-    synchronizeActiveAccountCredentials()
-    let results = await quotaReader.fetchSnapshotResults(for: accounts)
+    synchronizeActiveAccountCredentials(trace: trace)
+    let results = await QuotaRefreshTrace.$current.withValue(trace) {
+      await quotaReader.fetchSnapshotResults(for: accounts)
+    }
     let applicableAccounts = accounts.filter { current in
       guard let requested = requestedAccounts[current.id],
         current.source == requested.source, current.identityHash == requested.identityHash
@@ -563,16 +567,16 @@ public final class SwitchGPTAppStore {
       }
     }
     let failedCount = applicableAccounts.count - snapshots.count
-    let hasUnavailableDetails = applicableAccounts.contains { account in
+    let partialCount = applicableAccounts.count { account in
       guard case .codexHome = account.source else { return false }
       return snapshots[account.id]?.usage.hasUnavailableDetails == true
     }
+    let hasUnavailableDetails = partialCount > 0
 
     guard !snapshots.isEmpty else {
+      trace.batchFinished(updated: 0, failed: failedCount)
       if reportsActivity {
         activity = .failure(message: "Could not refresh usage")
-      } else if failedCount > 0 {
-        NSLog("[SwitchGPT/quota] background refresh failed for all configured accounts")
       }
       return
     }
@@ -601,7 +605,8 @@ public final class SwitchGPTAppStore {
     {
       lastRefreshedAt = startedAt
     }
-    if persistState() {
+    if persistState(trace: trace) {
+      trace.batchFinished(updated: snapshots.count, failed: failedCount, partial: partialCount)
       if reportsActivity {
         if failedCount == 0 && hasUnavailableDetails {
           activity = .partial(
@@ -616,6 +621,8 @@ public final class SwitchGPTAppStore {
           )
         }
       }
+    } else {
+      trace.batchFinished(updated: 0, failed: failedCount + snapshots.count)
     }
   }
 
@@ -629,10 +636,19 @@ public final class SwitchGPTAppStore {
       let account = accounts.first(where: { $0.id == accountID })
     else { return false }
 
+    let trace = QuotaRefreshTrace(source: recoveringExpiredSwitchTarget ? .switchTarget : .dashboardAccount)
+    trace.batchStarted(accounts: 1, parallelism: 1)
+    var refreshed = false
+    var partial = false
+    defer {
+      trace.batchFinished(updated: refreshed ? 1 : 0, failed: refreshed ? 0 : 1, partial: partial ? 1 : 0)
+    }
     activity = .refreshing
-    synchronizeActiveAccountCredentials()
+    synchronizeActiveAccountCredentials(trace: trace)
     let startedAt = Date()
-    let result = await quotaReader.fetchSnapshotResults(for: [account])[accountID]
+    let result = await QuotaRefreshTrace.$current.withValue(trace) {
+      await quotaReader.fetchSnapshotResults(for: [account])[accountID]
+    }
     do {
       let snapshot: AccountQuotaSnapshot?
       if case .success(let ordinary) = result {
@@ -642,8 +658,10 @@ public final class SwitchGPTAppStore {
         fileStore.fileURL == PreviewStateFileStore.defaultStore.fileURL,
         let synchronizer = credentialSynchronizer as? ActiveAccountCredentialSynchronizer
       {
-        snapshot = try await BackgroundUsageRefresh(credentialSynchronizer: synchronizer)
-          .recoverExpiredSwitchTarget(account)
+        snapshot = try await QuotaRefreshTrace.$current.withValue(trace.forAccount(1)) {
+          try await BackgroundUsageRefresh(credentialSynchronizer: synchronizer)
+            .recoverExpiredSwitchTarget(account)
+        }
       } else {
         snapshot = nil
       }
@@ -655,6 +673,7 @@ public final class SwitchGPTAppStore {
         return false
       }
       if accounts[index].usageRefreshedAt.map({ $0 > startedAt }) == true {
+        refreshed = true
         activity = .success(message: "Selected account refreshed")
         return true
       }
@@ -688,7 +707,9 @@ public final class SwitchGPTAppStore {
         identityHash: previous.identityHash,
         usageRefreshedAt: startedAt
       )
-      if persistState() {
+      if persistState(trace: trace.forAccount(1)) {
+        refreshed = true
+        partial = hasUnavailableDetails
         quotaRefreshFailures.removeValue(forKey: accountID)
         activity = hasUnavailableDetails
           ? .partial(message: "Quota updated; some token activity or reset-credit details are unavailable.")
@@ -708,15 +729,23 @@ public final class SwitchGPTAppStore {
     }
   }
 
-  private func synchronizeActiveAccountCredentials() {
+  private func synchronizeActiveAccountCredentials(trace: QuotaRefreshTrace? = nil) {
+    let start = ContinuousClock.now
+    trace?.event(.credentialSync, .started)
     do {
       if let accountID = try credentialSynchronizer.synchronize(accounts: accounts) {
         currentAccountID = accountID
+        trace?.event(.credentialSync, .succeeded, since: start)
+      } else {
+        trace?.event(.credentialSync, .unavailable, since: start)
       }
     } catch {
       // Keep querying saved profiles when the desktop is signed out or unavailable.
-      // Never log authentication contents or raw service responses.
-      NSLog("[SwitchGPT/account] active credential synchronization failed")
+      if let trace {
+        trace.event(.credentialSync, .failed, since: start, error: error)
+      } else {
+        NSLog("[SwitchGPT/account] active credential synchronization failed: %@", AccountReportError.safe(error).code)
+      }
     }
   }
 
@@ -819,18 +848,22 @@ public final class SwitchGPTAppStore {
     activity = .ready
   }
 
-  private func persistState() -> Bool {
+  private func persistState(trace: QuotaRefreshTrace? = nil) -> Bool {
     guard !accounts.isEmpty else { return true }
     let state = PreviewState(
       accounts: accounts,
       currentAccountID: currentAccountID,
       lastRefreshedAt: lastRefreshedAt
     )
+    let start = ContinuousClock.now
+    trace?.event(.saveSnapshots, .started)
     do {
       try persistence.save(state)
+      trace?.event(.saveSnapshots, .succeeded, since: start)
       lastPersistenceError = nil
       return true
     } catch {
+      trace?.event(.saveSnapshots, .failed, since: start, error: error)
       lastPersistenceError = error.localizedDescription
       activity = .failure(message: "Could not save local preview state")
       return false

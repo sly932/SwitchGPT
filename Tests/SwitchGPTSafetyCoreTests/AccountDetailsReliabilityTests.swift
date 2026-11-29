@@ -38,6 +38,119 @@ final class AccountDetailsReliabilityTests: XCTestCase {
     XCTAssertEqual(try fixture.methods().filter { $0 == "account/rateLimits/read" }.count, 2)
   }
 
+  func testReadOnlyQuotaRecoversFromOneEarlyProcessExit() async throws {
+    let fixture = try DetailsFixture(responses: Array(DetailsFixture.responses.prefix(3)) + [
+      DetailsFixture.exitBeforeQuotaReply(once: true), DetailsFixture.tokenActivity,
+    ])
+    defer { fixture.remove() }
+    let account = try fixture.account()
+    let authenticationURL = fixture.home.appendingPathComponent("auth.json")
+    let originalAuthentication = try Data(contentsOf: authenticationURL)
+
+    let snapshots = try await fixture.reader.fetchSnapshots(for: [account])
+
+    XCTAssertEqual(snapshots[account.id]?.usage.weekly.usedPercent, 12)
+    XCTAssertEqual(try fixture.methods(), [
+      "initialize", "account/login/start", "account/read", "account/rateLimits/read",
+      "initialize", "account/login/start", "account/read", "account/rateLimits/read",
+      "account/usage/read",
+    ])
+    XCTAssertEqual(try Data(contentsOf: authenticationURL), originalAuthentication)
+  }
+
+  func testReadOnlyQuotaStopsAfterOneRestartOnRepeatedEarlyProcessExits() async throws {
+    let fixture = try DetailsFixture(responses: Array(DetailsFixture.responses.prefix(3)) + [
+      DetailsFixture.exitBeforeQuotaReply(),
+    ])
+    defer { fixture.remove() }
+    let account = try fixture.account()
+
+    let results = await fixture.reader.fetchSnapshotResults(for: [account])
+
+    XCTAssertEqual(results[account.id], .failure(.timedOut))
+    XCTAssertEqual(try fixture.methods(), [
+      "initialize", "account/login/start", "account/read", "account/rateLimits/read",
+      "initialize", "account/login/start", "account/read", "account/rateLimits/read",
+    ])
+  }
+
+  func testReadOnlyQuotaRecoversFromOneStalledIdentityRead() async throws {
+    var responses = DetailsFixture.responses
+    responses[2]["delayOnce"] = 10
+    responses[3] = DetailsFixture.rateLimits(details: true)
+    let fixture = try DetailsFixture(responses: responses)
+    defer { fixture.remove() }
+    let account = try fixture.account()
+    let started = ContinuousClock.now
+
+    let snapshots = try await fixture.reader.fetchSnapshots(for: [account])
+
+    XCTAssertEqual(snapshots[account.id]?.usage.weekly.usedPercent, 12)
+    let elapsed = started.duration(to: .now)
+    XCTAssertTrue(elapsed >= .milliseconds(4_500) && elapsed < .milliseconds(8_500))
+    XCTAssertEqual(try fixture.methods(), [
+      "initialize", "account/login/start", "account/read",
+      "initialize", "account/login/start", "account/read", "account/rateLimits/read",
+      "account/usage/read",
+    ])
+    let renewals = try fixture.events().compactMap { $0["refreshToken"] as? Bool }
+    XCTAssertEqual(renewals, [false, false])
+  }
+
+  func testSlowIdentityReadStillCompletesInItsFirstSession() async throws {
+    var responses = DetailsFixture.responses
+    responses[2]["delay"] = 3
+    responses[3] = DetailsFixture.rateLimits(details: true)
+    let fixture = try DetailsFixture(responses: responses)
+    defer { fixture.remove() }
+    let account = try fixture.account()
+
+    let snapshots = try await fixture.reader.fetchSnapshots(for: [account])
+
+    XCTAssertEqual(snapshots[account.id]?.usage.weekly.usedPercent, 12)
+    XCTAssertEqual(try fixture.methods(), [
+      "initialize", "account/login/start", "account/read", "account/rateLimits/read",
+      "account/usage/read",
+    ])
+  }
+
+  func testDisabledIdentityRecoveryKeepsConfiguredTimeout() async throws {
+    var responses = DetailsFixture.responses
+    responses[2]["delayOnce"] = 10
+    let fixture = try DetailsFixture(responses: responses)
+    defer { fixture.remove() }
+    let account = try fixture.account()
+    let reader = CodexAppServerQuotaReader(
+      codexBinaryURL: fixture.binary, timeout: .seconds(5), allowsIdentityTimeoutRecovery: false)
+    let started = ContinuousClock.now
+
+    let results = await reader.fetchSnapshotResults(for: [account])
+
+    XCTAssertEqual(results[account.id], .failure(.timedOut))
+    let elapsed = started.duration(to: .now)
+    XCTAssertTrue(elapsed >= .milliseconds(4_500) && elapsed < .seconds(7))
+    XCTAssertEqual(try fixture.methods(), ["initialize", "account/login/start", "account/read"])
+  }
+
+  func testManagedQuotaEarlyProcessExitDoesNotRepeatRenewal() async throws {
+    let responses = DetailsFixture.responses
+    let fixture = try DetailsFixture(responses: [
+      responses[0], responses[2], DetailsFixture.exitBeforeQuotaReply(once: true),
+    ])
+    defer { fixture.remove() }
+
+    do {
+      _ = try await fixture.reader.probeManagedProfile(
+        codexHomePath: fixture.home.path, refreshToken: true)
+      XCTFail("Expected a managed session that lost its process to fail without repeating renewal")
+    } catch {
+      XCTAssertEqual(error as? QuotaReadingError, .timedOut)
+    }
+    XCTAssertEqual(try fixture.methods(), ["initialize", "account/read", "account/rateLimits/read"])
+    let renewals = try fixture.events().compactMap { $0["refreshToken"] as? Bool }
+    XCTAssertEqual(renewals, [true])
+  }
+
   func testQuotaAuthenticationAndPermanentErrorsDoNotRetry() async throws {
     let cases: [(Int, String, QuotaReadingError)] = [
       (-32603, "request failed: 401 Unauthorized; fixture", .authenticationRejected),
@@ -58,6 +171,39 @@ final class AccountDetailsReliabilityTests: XCTestCase {
       XCTAssertEqual(try fixture.methods().filter { $0 == "account/rateLimits/read" }.count, 1)
     }
     XCTAssertTrue(QuotaReadingError.identityMismatch.needsSignIn)
+  }
+
+  func testNullQuotaResultReportsInvalidProtocolResponse() async throws {
+    let fixture = try DetailsFixture(responses: Array(DetailsFixture.responses.prefix(3)) + [
+      ["method": "account/rateLimits/read", "result": NSNull()],
+    ])
+    defer { fixture.remove() }
+    let account = try fixture.account()
+
+    let results = await fixture.reader.fetchSnapshotResults(for: [account])
+
+    XCTAssertEqual(results[account.id], .failure(.invalidProtocolResponse))
+    XCTAssertEqual(try fixture.methods().filter { $0 == "account/rateLimits/read" }.count, 1)
+  }
+
+  func testQuotaRPCErrorReportOmitsSensitiveResponseText() async throws {
+    let markers = ["rpc-private@example.invalid", "rpc-fixture-token", "/tmp/rpc-fixture-home"]
+    let fixture = try DetailsFixture(responses: Array(DetailsFixture.responses.prefix(3)) + [
+      DetailsFixture.error(
+        method: "account/rateLimits/read", code: -32602, message: markers.joined(separator: " ")),
+    ])
+    defer { fixture.remove() }
+    let account = try fixture.account()
+
+    let report = await AccountReportService(reader: fixture.reader)
+      .report(accounts: [account], includeUsage: false)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .withoutEscapingSlashes
+    let encodedReport = String(decoding: try encoder.encode(report), as: UTF8.self)
+
+    XCTAssertEqual(report.errorCount, 1)
+    XCTAssertEqual(report.accounts.first?.error?.code, "invalid_protocol_response")
+    XCTAssertTrue(markers.allSatisfy { !encodedReport.contains($0) })
   }
 
   func testDeletedAccountDirectoryOffersSignInRecovery() async throws {
@@ -477,6 +623,12 @@ private struct DetailsFixture {
     ["method": method, "error": ["code": code, "message": message]]
   }
 
+  static func exitBeforeQuotaReply(once: Bool = false) -> [String: Any] {
+    var response = rateLimits(details: true)
+    response["exitBeforeReply"] = once ? "once" : "always"
+    return response
+  }
+
   static var quotaTransportError: [String: Any] {
     ["method": "account/rateLimits/read", "error": [
       "code": -32603, "message": "failed to fetch rate limits: error sending request for url",
@@ -500,8 +652,15 @@ private struct DetailsFixture {
       #!/usr/bin/python3
       import json, sys, time, os, signal, fcntl
       responses = json.loads(r'''\(encoded)''')
+      log_path = json.loads(r'''\(logPath)''')
+      def first_occurrence(name):
+          try:
+              with open(log_path + '.' + name, 'x'):
+                  return True
+          except FileExistsError:
+              return False
       def event(value):
-          with open(json.loads(r'''\(logPath)'''), 'a') as f:
+          with open(log_path, 'a') as f:
               fcntl.flock(f, fcntl.LOCK_EX)
               f.write(json.dumps(value) + '\\n')
               f.flush()
@@ -516,13 +675,22 @@ private struct DetailsFixture {
           if 'id' not in request:
               continue
           method = request['method']
-          event({'method':method})
+          request_event = {'method':method}
+          if method == 'account/read':
+              request_event['refreshToken'] = request['params']['refreshToken']
+          event(request_event)
           response = responses[index] if index < len(responses) else {}
           index += 1
           if response.get('method') != method:
               result = {'error':{'code':-32601, 'message':'unexpected fixture request'}}
           else:
               time.sleep(response.get('delay', 0))
+              if response.get('delayOnce') and first_occurrence('delayed'):
+                  time.sleep(response['delayOnce'])
+              if response.get('exitBeforeReply') == 'always':
+                  stop()
+              if response.get('exitBeforeReply') == 'once' and first_occurrence('exited'):
+                  stop()
               result = {k:v for k,v in response.items() if k in ['result','error']}
           result['id'] = request['id']
           print(json.dumps(result), flush=True)

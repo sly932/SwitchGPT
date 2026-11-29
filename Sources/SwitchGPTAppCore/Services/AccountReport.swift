@@ -112,13 +112,19 @@ public struct AccountReportService: Sendable {
   public func report(
     accounts: [AccountRecord], includeUsage: Bool, cached: Bool = false
   ) async -> AccountReport {
+    let trace: QuotaRefreshTrace? = cached ? nil
+      : QuotaRefreshTrace(source: includeUsage ? .cliUsage : .cliQuota)
+    trace?.batchStarted(accounts: accounts.count, parallelism: min(4, accounts.count))
     var entries: [AccountReportEntry] = []
     for start in stride(from: 0, to: accounts.count, by: 4) {
       let batch = Array(accounts[start..<min(start + 4, accounts.count)])
       let results = await withTaskGroup(of: (Int, AccountReportEntry).self) { group in
         for (index, account) in batch.enumerated() {
           group.addTask {
-            (index, await entry(account, includeUsage: includeUsage, cached: cached))
+            let result = await QuotaRefreshTrace.$current.withValue(trace?.forAccount(start + index + 1)) {
+              await entry(account, includeUsage: includeUsage, cached: cached)
+            }
+            return (index, result)
           }
         }
         var results: [(Int, AccountReportEntry)] = []
@@ -127,10 +133,14 @@ public struct AccountReportService: Sendable {
       }
       entries.append(contentsOf: results)
     }
-    return AccountReport(
+    let report = AccountReport(
       command: includeUsage ? "usage" : "quota", source: cached ? "cache" : "live",
       generatedAt: Date(), accounts: entries
     )
+    trace?.batchFinished(
+      updated: report.totalCount - report.errorCount, failed: report.errorCount,
+      partial: report.partialCount)
+    return report
   }
 
   private func entry(
