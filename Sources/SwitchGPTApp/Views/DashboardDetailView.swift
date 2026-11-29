@@ -155,7 +155,7 @@ struct DashboardDetailView: View {
     }
   }
 
-  private func refreshUsage() {
+  private func refreshUsage(for accountID: AccountID? = nil) {
     guard !isRefreshing, !store.activity.isBusy else { return }
     refreshFeedback = .refreshing
 
@@ -164,7 +164,11 @@ struct DashboardDetailView: View {
       // even when a cached or local response completes immediately.
       try? await Task.sleep(for: .milliseconds(120))
       guard !Task.isCancelled else { return }
-      await store.refresh()
+      if let accountID {
+        await store.refreshAccount(accountID)
+      } else {
+        await store.refresh()
+      }
       guard !Task.isCancelled else { return }
 
       switch store.activity {
@@ -258,15 +262,19 @@ struct DashboardDetailView: View {
       Image(systemName: selectedAccountRefreshFailed ? "exclamationmark.triangle.fill" : activitySymbol)
         .font(.system(size: 13, weight: .medium))
         .foregroundStyle(selectedAccountRefreshFailed ? ChatGPTStyle.warningOrange : activityColor)
-      Text(selectedAccountRefreshFailed
-        ? L10n.string("This account could not update its usage. Previous usage is shown. If its login expired, sign in again.")
-        : L10n.activityMessage(store.activity))
+      Text(activityBannerMessage)
         .font(.system(size: 13))
       Spacer()
-      if selectedAccountRefreshFailed, let account {
-        Button(L10n.string("Sign in again")) { onReauthenticate(account.id) }
-          .buttonStyle(ChatGPTSecondaryButtonStyle())
-          .disabled(store.accountOnboardingActivity.isInProgress || store.activity.blocksAccountOnboarding)
+      if let failure = selectedAccountRefreshFailure, let account {
+        if failure.needsSignIn {
+          Button(L10n.string("Sign in again")) { onReauthenticate(account.id) }
+            .buttonStyle(ChatGPTSecondaryButtonStyle())
+            .disabled(store.accountOnboardingActivity.isInProgress || store.activity.blocksAccountOnboarding)
+        } else {
+          Button(L10n.string("Try again")) { refreshUsage(for: account.id) }
+            .buttonStyle(ChatGPTSecondaryButtonStyle())
+            .disabled(isRefreshing || store.activity.isBusy)
+        }
       } else if !store.activity.isBusy {
         Button("Dismiss") {
           store.resetActivity()
@@ -288,9 +296,20 @@ struct DashboardDetailView: View {
     }
   }
 
-  private var selectedAccountRefreshFailed: Bool {
-    account.map { store.quotaRefreshFailedAccountIDs.contains($0.id) } ?? false
+  private var activityBannerMessage: String {
+    guard let failure = selectedAccountRefreshFailure else {
+      return L10n.activityMessage(store.activity)
+    }
+    return failure.needsSignIn
+      ? L10n.string("This account needs to sign in again. Showing the last available usage.")
+      : L10n.string("Could not update this account’s usage. Showing the last available usage.")
   }
+
+  private var selectedAccountRefreshFailure: QuotaReadingError? {
+    account.flatMap { store.quotaRefreshFailures[$0.id] }
+  }
+
+  private var selectedAccountRefreshFailed: Bool { selectedAccountRefreshFailure != nil }
 
   private var isReady: Bool {
     if case .ready = store.activity { return true }

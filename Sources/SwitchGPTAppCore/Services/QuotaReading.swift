@@ -3,13 +3,27 @@ import Foundation
 public protocol QuotaReading: Sendable {
   func fetchSnapshots(for accounts: [AccountRecord]) async throws
     -> [AccountID: AccountQuotaSnapshot]
+  func fetchSnapshotResults(for accounts: [AccountRecord]) async -> [AccountID: AccountQuotaResult]
 }
 
 extension QuotaReading {
+  public func fetchSnapshotResults(for accounts: [AccountRecord]) async
+    -> [AccountID: AccountQuotaResult]
+  {
+    do {
+      return try await fetchSnapshots(for: accounts).mapValues { .success($0) }
+    } catch {
+      let failure = error as? QuotaReadingError ?? .invalidProtocolResponse
+      return Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, .failure(failure)) })
+    }
+  }
+
   public func fetchUsage(for accounts: [AccountRecord]) async throws -> [AccountID: AccountUsage] {
     try await fetchSnapshots(for: accounts).mapValues(\.usage)
   }
 }
+
+public typealias AccountQuotaResult = Result<AccountQuotaSnapshot, QuotaReadingError>
 
 public struct AccountQuotaSnapshot: Equatable, Sendable {
   public let email: String?
@@ -64,8 +78,20 @@ public enum QuotaReadingError: Error, Equatable, LocalizedError, Sendable {
   case missingCodexBinary
   case processLaunchFailed
   case timedOut
+  case quotaServiceUnavailable
+  case authenticationRejected
   case invalidProtocolResponse
   case missingRateLimit
+
+  public var needsSignIn: Bool {
+    switch self {
+    case .authenticationRejected, .missingAuthenticationFile, .invalidAuthenticationFile,
+      .invalidHomePath, .identityMismatch:
+      return true
+    default:
+      return false
+    }
+  }
 
   public var errorDescription: String? {
     switch self {
@@ -89,6 +115,10 @@ public enum QuotaReadingError: Error, Equatable, LocalizedError, Sendable {
       return "The read-only app-server could not be started."
     case .timedOut:
       return "The read-only quota request timed out."
+    case .quotaServiceUnavailable:
+      return "The quota service is temporarily unavailable."
+    case .authenticationRejected:
+      return "The quota service rejected this account’s sign-in."
     case .invalidProtocolResponse:
       return "The read-only app-server returned an invalid response."
     case .missingRateLimit:

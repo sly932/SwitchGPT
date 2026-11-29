@@ -26,6 +26,19 @@ public struct CodexAppServerQuotaReader: QuotaReading, ReadOnlyAccountProbing, S
   public func fetchSnapshots(for accounts: [AccountRecord]) async throws
     -> [AccountID: AccountQuotaSnapshot]
   {
+    let results = await fetchSnapshotResults(for: accounts)
+    let snapshots = results.compactMapValues { try? $0.get() }
+    if snapshots.isEmpty {
+      for account in accounts {
+        if case .failure(let error) = results[account.id] { throw error }
+      }
+    }
+    return snapshots
+  }
+
+  public func fetchSnapshotResults(for accounts: [AccountRecord]) async
+    -> [AccountID: AccountQuotaResult]
+  {
     let realAccounts = accounts.compactMap { account -> (AccountID, String)? in
       guard case .codexHome(let path) = account.source else { return nil }
       return (account.id, path)
@@ -36,9 +49,9 @@ public struct CodexAppServerQuotaReader: QuotaReading, ReadOnlyAccountProbing, S
     }
 
     let codexBinaryURL = self.codexBinaryURL
-    let batchResult = await withTaskGroup(
-      of: (AccountID, Result<AccountQuotaSnapshot, QuotaReadingError>).self,
-      returning: Result<[AccountID: AccountQuotaSnapshot], QuotaReadingError>.self
+    return await withTaskGroup(
+      of: (AccountID, AccountQuotaResult).self,
+      returning: [AccountID: AccountQuotaResult].self
     ) { group in
       // Each account starts its own app-server and several network reads. Bound the
       // fan-out so adding accounts does not overwhelm the local server or service.
@@ -87,27 +100,15 @@ public struct CodexAppServerQuotaReader: QuotaReading, ReadOnlyAccountProbing, S
         }
       }
 
-      var result: [AccountID: AccountQuotaSnapshot] = [:]
-      var firstFailure: QuotaReadingError?
+      var result: [AccountID: AccountQuotaResult] = [:]
       for await (accountID, attempt) in group {
-        switch attempt {
-        case .success(let snapshot):
-          result[accountID] = snapshot
-        case .failure(let error):
-          if firstFailure == nil {
-            firstFailure = error
-          }
-        }
+        result[accountID] = attempt
         if let (nextAccountID, path) = pendingAccounts.next() {
           enqueue(nextAccountID, path)
         }
       }
-      if result.isEmpty, let firstFailure {
-        return .failure(firstFailure)
-      }
-      return .success(result)
+      return result
     }
-    return try batchResult.get()
   }
 
   public func probe(codexHomePath: String) async throws -> ReadOnlyAccountProbe {
@@ -227,6 +228,18 @@ public struct MixedQuotaReader: QuotaReading, Sendable {
     }
     return result
   }
+
+  public func fetchSnapshotResults(for accounts: [AccountRecord]) async
+    -> [AccountID: AccountQuotaResult]
+  {
+    let mockAccounts = accounts.filter {
+      if case .mock = $0.source { return true }
+      return false
+    }
+    let mockResults = await mockReader.fetchSnapshotResults(for: mockAccounts)
+    let codexResults = await codexReader.fetchSnapshotResults(for: accounts)
+    return mockResults.merging(codexResults) { _, latest in latest }
+  }
 }
 
 private struct ReadOnlyAccountAuthentication: Sendable {
@@ -239,14 +252,14 @@ private struct ReadOnlyAccountAuthentication: Sendable {
   init(sourcePath: String) throws {
     let sourceURL = URL(fileURLWithPath: sourcePath).standardizedFileURL
     let fileManager = FileManager.default
-    let sourceValues = try sourceURL.resourceValues(forKeys: [.isSymbolicLinkKey])
-    guard sourceValues.isSymbolicLink != true else {
-      throw QuotaReadingError.invalidHomePath
-    }
     var isDirectory: ObjCBool = false
     guard fileManager.fileExists(atPath: sourceURL.path, isDirectory: &isDirectory),
       isDirectory.boolValue
     else {
+      throw QuotaReadingError.invalidHomePath
+    }
+    let sourceValues = try sourceURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+    guard sourceValues.isSymbolicLink != true else {
       throw QuotaReadingError.invalidHomePath
     }
 
@@ -472,6 +485,16 @@ private struct CodexAppServerClient: Sendable {
       killItem.cancel()
     }
 
+    do {
+      return try requestSnapshot(input: input, output: output, deadline: deadline)
+    } catch let error as AppServerResponseError {
+      throw error.quotaReadingError
+    }
+  }
+
+  private func requestSnapshot(input: Pipe, output: Pipe, deadline: ContinuousClock.Instant) throws
+    -> ReadOnlyQuotaSnapshot
+  {
     var nextID = 1
     _ = try request(
       method: "initialize",
@@ -519,13 +542,8 @@ private struct CodexAppServerClient: Sendable {
     case .managed:
       accountMetadata = try CodexAccountDecoder.decode(from: accountData)
     }
-    let rateLimitsData = try request(
-      method: "account/rateLimits/read",
-      params: NSNull(),
-      input: input,
-      output: output,
-      nextID: &nextID, deadline: deadline
-    )
+    let rateLimitsData = try readRequiredRateLimits(
+      input: input, output: output, nextID: &nextID, deadline: deadline)
     var quotaUsage = try CodexRateLimitDecoder.decodeUsage(from: rateLimitsData)
     var planName = try CodexRateLimitDecoder.decodePlanName(
       from: rateLimitsData, fallback: accountMetadata.planName
@@ -562,6 +580,23 @@ private struct CodexAppServerClient: Sendable {
       planName: planName,
       usage: tokenActivity.map { quotaUsage.withTokenActivity($0) } ?? quotaUsage
     )
+  }
+
+  private func readRequiredRateLimits(
+    input: Pipe, output: Pipe, nextID: inout Int, deadline: ContinuousClock.Instant
+  ) throws -> Data {
+    do {
+      return try request(
+        method: "account/rateLimits/read", params: NSNull(), input: input, output: output,
+        nextID: &nextID, deadline: deadline)
+    } catch let error as AppServerResponseError
+      where error.isTransientQuotaFailure && ContinuousClock.now < deadline
+    {
+      // Retry the read in the same session. account/read may already have renewed a managed login.
+      return try request(
+        method: "account/rateLimits/read", params: NSNull(), input: input, output: output,
+        nextID: &nextID, deadline: deadline)
+    }
   }
 
   private func readTokenActivity(
@@ -663,11 +698,8 @@ private struct CodexAppServerClient: Sendable {
 
         if let error = response["error"] as? [String: Any] {
           let code = (error["code"] as? NSNumber)?.intValue
-          let message = error["message"] as? String
-          let authenticationRejected = message?.contains(" failed: 401 Unauthorized;") == true
-            || message == "codex account authentication required to read rate limits"
-            || message == "codex account authentication required to read token usage"
-          throw AppServerResponseError(code: code, authenticationRejected: authenticationRejected)
+          let message = error["message"] as? String ?? ""
+          throw AppServerResponseError(code: code, message: message)
         }
         guard let result = response["result"] else {
           throw QuotaReadingError.invalidProtocolResponse
@@ -681,6 +713,25 @@ private struct CodexAppServerClient: Sendable {
 private struct AppServerResponseError: Error {
   let code: Int?
   let authenticationRejected: Bool
+  let isTransientQuotaFailure: Bool
+
+  init(code: Int?, message: String) {
+    self.code = code
+    let status = message.range(of: #"(?<= failed: )[1-5][0-9]{2}(?= )"#, options: .regularExpression)
+      .flatMap { Int(message[$0]) }
+    authenticationRejected = status == 401
+      || message == "codex account authentication required to read rate limits"
+      || message == "codex account authentication required to read token usage"
+    isTransientQuotaFailure = code == -32603 && !authenticationRejected
+      && (status.map { $0 == 408 || (500...599).contains($0) }
+        ?? message.localizedCaseInsensitiveContains("error sending request"))
+  }
+
+  var quotaReadingError: QuotaReadingError {
+    if authenticationRejected { return .authenticationRejected }
+    if isTransientQuotaFailure { return .quotaServiceUnavailable }
+    return .invalidProtocolResponse
+  }
 
   var isRetryable: Bool {
     // Authentication, invalid parameters and unsupported methods require action

@@ -4,6 +4,156 @@ import XCTest
 @testable import SwitchGPTAppCore
 
 final class AccountDetailsReliabilityTests: XCTestCase {
+  func testRetriesFirstQuotaRequestAfterTransportFailure() async throws {
+    let fixture = try DetailsFixture(responses: Array(DetailsFixture.responses.prefix(3)) + [
+      DetailsFixture.quotaTransportError, DetailsFixture.rateLimits(details: true),
+      DetailsFixture.tokenActivity,
+    ])
+    defer { fixture.remove() }
+    let account = try fixture.account()
+    let authenticationURL = fixture.home.appendingPathComponent("auth.json")
+    let originalAuthentication = try Data(contentsOf: authenticationURL)
+
+    let snapshots = try await fixture.reader.fetchSnapshots(for: [account])
+
+    XCTAssertEqual(snapshots[account.id]?.usage.weekly.usedPercent, 12)
+    XCTAssertEqual(try fixture.methods(), [
+      "initialize", "account/login/start", "account/read", "account/rateLimits/read",
+      "account/rateLimits/read", "account/usage/read",
+    ])
+    XCTAssertEqual(try Data(contentsOf: authenticationURL), originalAuthentication)
+  }
+
+  func testQuotaTransportRetryStopsAfterSecondFailureAndReportsSafeError() async throws {
+    let fixture = try DetailsFixture(responses: Array(DetailsFixture.responses.prefix(3)) + [
+      DetailsFixture.quotaTransportError, DetailsFixture.quotaTransportError,
+    ])
+    defer { fixture.remove() }
+    let account = try fixture.account()
+
+    let report = await AccountReportService(reader: fixture.reader)
+      .report(accounts: [account], includeUsage: false)
+
+    XCTAssertEqual(report.accounts.first?.error?.code, "quota_service_unavailable")
+    XCTAssertEqual(try fixture.methods().filter { $0 == "account/rateLimits/read" }.count, 2)
+  }
+
+  func testQuotaAuthenticationAndPermanentErrorsDoNotRetry() async throws {
+    let cases: [(Int, String, QuotaReadingError)] = [
+      (-32603, "request failed: 401 Unauthorized; fixture", .authenticationRejected),
+      (-32603, "codex account authentication required to read rate limits", .authenticationRejected),
+      (-32601, "unknown method", .invalidProtocolResponse),
+      (-32603, "request failed: 403 Forbidden; fixture", .invalidProtocolResponse),
+    ]
+    for (code, message, expected) in cases {
+      let fixture = try DetailsFixture(responses: Array(DetailsFixture.responses.prefix(3)) + [
+        DetailsFixture.error(method: "account/rateLimits/read", code: code, message: message),
+      ])
+      defer { fixture.remove() }
+      let account = try fixture.account()
+
+      let results = await fixture.reader.fetchSnapshotResults(for: [account])
+
+      XCTAssertEqual(results[account.id], .failure(expected))
+      XCTAssertEqual(try fixture.methods().filter { $0 == "account/rateLimits/read" }.count, 1)
+    }
+    XCTAssertTrue(QuotaReadingError.identityMismatch.needsSignIn)
+  }
+
+  func testDeletedAccountDirectoryOffersSignInRecovery() async throws {
+    let fixture = try DetailsFixture(responses: [])
+    defer { fixture.remove() }
+    let account = try fixture.account()
+    try FileManager.default.removeItem(at: fixture.home)
+
+    let results = await fixture.reader.fetchSnapshotResults(for: [account])
+
+    XCTAssertEqual(results[account.id], .failure(.invalidHomePath))
+    XCTAssertTrue(QuotaReadingError.invalidHomePath.needsSignIn)
+  }
+
+  func testUnansweredQuotaRequestCannotExtendAccountDeadline() async throws {
+    var responses = DetailsFixture.responses
+    responses[3]["delay"] = 3
+    let fixture = try DetailsFixture(responses: responses)
+    defer { fixture.remove() }
+    let account = try fixture.account()
+    let reader = CodexAppServerQuotaReader(codexBinaryURL: fixture.binary, timeout: .seconds(1))
+    let start = ContinuousClock.now
+
+    let results = await reader.fetchSnapshotResults(for: [account])
+
+    XCTAssertEqual(results[account.id], .failure(.timedOut))
+    XCTAssertTrue(start.duration(to: .now) < .seconds(2))
+    XCTAssertEqual(try fixture.methods().filter { $0 == "account/rateLimits/read" }.count, 1)
+  }
+
+  func testManagedQuotaRetryDoesNotReadAccountAgain() async throws {
+    let responses = DetailsFixture.responses
+    let fixture = try DetailsFixture(responses: [
+      responses[0], responses[2], DetailsFixture.quotaTransportError,
+      DetailsFixture.rateLimits(details: true), DetailsFixture.tokenActivity,
+    ])
+    defer { fixture.remove() }
+
+    let probe = try await fixture.reader.probeManagedProfile(
+      codexHomePath: fixture.home.path, refreshToken: true)
+
+    XCTAssertEqual(probe.usage.weekly.usedPercent, 12)
+    XCTAssertEqual(try fixture.methods(), [
+      "initialize", "account/read", "account/rateLimits/read", "account/rateLimits/read",
+      "account/usage/read",
+    ])
+  }
+
+  func testDirectProbeReportsAuthenticationRejection() async throws {
+    let fixture = try DetailsFixture(responses: Array(DetailsFixture.responses.prefix(3)) + [
+      DetailsFixture.error(method: "account/rateLimits/read", code: -32603,
+                           message: "request failed: 401 Unauthorized; fixture"),
+    ])
+    defer { fixture.remove() }
+
+    do {
+      _ = try await fixture.reader.probe(codexHomePath: fixture.home.path)
+      XCTFail("Expected direct probe to fail")
+    } catch {
+      XCTAssertEqual(error as? QuotaReadingError, .authenticationRejected)
+    }
+    XCTAssertEqual(try fixture.methods().filter { $0 == "account/rateLimits/read" }.count, 1)
+  }
+
+  @MainActor
+  func testMixedRefreshRetainsReasonsAndRetryUpdatesOnlySelectedAccount() async throws {
+    let fixture = try DetailsFixture(responses: [])
+    defer { fixture.remove() }
+    let temporary = try fixture.account(id: "temporary")
+    let rejected = try fixture.account(id: "rejected")
+    let healthy = try fixture.account(id: "healthy")
+    let accounts = [temporary, rejected, healthy]
+    let updatedUsage = AccountUsage(weekly: UsageWindow(usedPercent: 12, resetAt: Date()))
+    let reader = UpdatingDetailsReader(usage: updatedUsage, failures: [
+      temporary.id: .quotaServiceUnavailable, rejected.id: .authenticationRejected,
+    ])
+    let store = SwitchGPTAppStore(quotaReader: reader, initialAccounts: accounts)
+
+    await store.refresh()
+
+    XCTAssertEqual(store.quotaRefreshFailures[temporary.id], .quotaServiceUnavailable)
+    XCTAssertEqual(store.quotaRefreshFailures[temporary.id]?.needsSignIn, false)
+    XCTAssertEqual(store.quotaRefreshFailures[rejected.id], .authenticationRejected)
+    XCTAssertEqual(store.quotaRefreshFailures[rejected.id]?.needsSignIn, true)
+    XCTAssertEqual(store.accounts.map(\.usage), [temporary.usage, rejected.usage, updatedUsage])
+
+    await reader.recover(temporary.id)
+    let refreshed = await store.refreshAccount(temporary.id)
+
+    XCTAssertTrue(refreshed)
+    XCTAssertEqual(store.quotaRefreshFailedAccountIDs, [rejected.id])
+    XCTAssertEqual(store.accounts.map(\.usage), [updatedUsage, rejected.usage, updatedUsage])
+    let requests = await reader.requests
+    XCTAssertEqual(requests, [accounts.map(\.id), [temporary.id]])
+  }
+
   func testRetriesCountOnlyResetCreditsAfterReadingTokenActivity() async throws {
     let fixture = try DetailsFixture(responses: DetailsFixture.responses + [
       DetailsFixture.rateLimits(details: true)
@@ -255,6 +405,32 @@ private struct DetailsReader: QuotaReading {
   }
 }
 
+private actor UpdatingDetailsReader: QuotaReading {
+  let usage: AccountUsage
+  var failures: [AccountID: QuotaReadingError]
+  private(set) var requests: [[AccountID]] = []
+
+  init(usage: AccountUsage, failures: [AccountID: QuotaReadingError]) {
+    self.usage = usage
+    self.failures = failures
+  }
+
+  func recover(_ id: AccountID) { failures.removeValue(forKey: id) }
+
+  func fetchSnapshots(for accounts: [AccountRecord]) async throws -> [AccountID: AccountQuotaSnapshot] {
+    await fetchSnapshotResults(for: accounts).compactMapValues { try? $0.get() }
+  }
+
+  func fetchSnapshotResults(for accounts: [AccountRecord]) async -> [AccountID: AccountQuotaResult] {
+    requests.append(accounts.map(\.id))
+    return Dictionary(uniqueKeysWithValues: accounts.map { account in
+      let result: AccountQuotaResult = failures[account.id].map { .failure($0) }
+        ?? .success(AccountQuotaSnapshot(planName: "Pro", usage: usage))
+      return (account.id, result)
+    })
+  }
+}
+
 private struct DetailsFixture {
   let root: URL
   let home: URL
@@ -297,8 +473,14 @@ private struct DetailsFixture {
     ]]
   }
 
-  static func error(method: String, code: Int) -> [String: Any] {
-    ["method": method, "error": ["code": code, "message": "fixture error"]]
+  static func error(method: String, code: Int, message: String = "fixture error") -> [String: Any] {
+    ["method": method, "error": ["code": code, "message": message]]
+  }
+
+  static var quotaTransportError: [String: Any] {
+    ["method": "account/rateLimits/read", "error": [
+      "code": -32603, "message": "failed to fetch rate limits: error sending request for url",
+    ]]
   }
 
   init(responses: [[String: Any]]) throws {

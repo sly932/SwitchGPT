@@ -32,6 +32,10 @@
 "周" = "Week";
 "未返回数据" = "No data returned";
 
+"Could not update this account’s usage. Showing the last available usage." = "Could not update this account’s usage. Showing the last available usage.";
+"This account needs to sign in again. Showing the last available usage." = "This account needs to sign in again. Showing the last available usage.";
+"Try again" = "Try again";
+
 /* All accounts token overview */
 "账号总览" = "Account overview";
 "全部账号 Token 活动" = "All accounts token activity";

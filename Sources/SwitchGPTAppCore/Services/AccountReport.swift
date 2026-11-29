@@ -93,6 +93,8 @@ public struct AccountReportError: Encodable, Sendable {
     case .missingCodexBinary: code = "missing_codex_binary"
     case .processLaunchFailed: code = "process_launch_failed"
     case .timedOut: code = "timed_out"
+    case .quotaServiceUnavailable: code = "quota_service_unavailable"
+    case .authenticationRejected: code = "authentication_rejected"
     case .invalidProtocolResponse: code = "invalid_protocol_response"
     case .missingRateLimit: code = "missing_rate_limit"
     }
