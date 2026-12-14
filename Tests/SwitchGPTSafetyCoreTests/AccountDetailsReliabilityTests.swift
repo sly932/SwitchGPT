@@ -371,14 +371,14 @@ final class AccountDetailsReliabilityTests: XCTestCase {
     XCTAssertEqual(store.quotaRefreshFailures[temporary.id]?.needsSignIn, false)
     XCTAssertEqual(store.quotaRefreshFailures[rejected.id], .authenticationRejected)
     XCTAssertEqual(store.quotaRefreshFailures[rejected.id]?.needsSignIn, true)
-    XCTAssertEqual(store.accounts.map(\.usage), [temporary.usage, rejected.usage, updatedUsage])
+    XCTAssertEqual(store.accounts.map(\.usage.weekly), [temporary.usage.weekly, rejected.usage.weekly, updatedUsage.weekly])
 
     await reader.recover(temporary.id)
     let refreshed = await store.refreshAccount(temporary.id)
 
     XCTAssertTrue(refreshed)
     XCTAssertEqual(store.quotaRefreshFailedAccountIDs, [rejected.id])
-    XCTAssertEqual(store.accounts.map(\.usage), [updatedUsage, rejected.usage, updatedUsage])
+    XCTAssertEqual(store.accounts.map(\.usage.weekly), [updatedUsage.weekly, rejected.usage.weekly, updatedUsage.weekly])
     let requests = await reader.requests
     XCTAssertEqual(requests, [accounts.map(\.id), [temporary.id]])
   }
@@ -621,6 +621,117 @@ final class AccountDetailsReliabilityTests: XCTestCase {
       XCTAssertNil(store.lastRefreshedAt)
     }
   }
+
+  @MainActor
+  func testRefreshPreservesTokenHistoryThroughFailureRestartAndRecovery() async throws {
+    let fixture = try DetailsFixture(responses: [])
+    defer { fixture.remove() }
+    let account = try fixture.account()
+    let persistence = PreviewStateFileStore(fileURL: fixture.root
+      .appendingPathComponent("state").appendingPathComponent("preview-state.json"))
+    let tokenActivity = AccountTokenActivity(
+      lifetimeTokens: 123, peakDailyTokens: 100, longestRunningTurnSec: 20,
+      currentStreakDays: 1, longestStreakDays: 1,
+      dailyUsageBuckets: [.init(startDate: "2026-11-04", tokens: 100)])
+    let reader = UpdatingDetailsReader(
+      usage: account.usage.withTokenActivity(tokenActivity), failures: [:])
+    let store = SwitchGPTAppStore(
+      quotaReader: reader, persistence: persistence, initialAccounts: [account])
+    await store.refresh()
+    let tokenTime = store.accounts[0].usage.tokenActivityRefreshedAt
+    XCTAssertTrue(tokenTime != nil)
+
+    let quotaOnly = AccountUsage(weekly: .init(usedPercent: 45, resetAt: Date()))
+    await reader.updateUsage(quotaOnly)
+    let refreshedQuota = await store.refreshAccount(account.id)
+    XCTAssertTrue(refreshedQuota)
+    XCTAssertEqual(store.accounts[0].usage.weekly.usedPercent, 45)
+    XCTAssertEqual(store.accounts[0].usage.tokenActivity, tokenActivity)
+    XCTAssertEqual(store.accounts[0].usage.tokenActivityRefreshedAt, tokenTime)
+    XCTAssertTrue(store.accounts[0].usage.tokenActivityIsStale)
+    XCTAssertEqual(store.allAccountsTokenActivity.activity?.lifetimeTokens, 123)
+
+    await reader.fail(account.id)
+    let refreshedWithQuotaFailure = await store.refreshAccount(account.id)
+    XCTAssertFalse(refreshedWithQuotaFailure)
+    await store.refresh()
+    XCTAssertEqual(store.quotaRefreshFailures[account.id], .timedOut)
+    XCTAssertEqual(store.accounts[0].usage.weekly.usedPercent, 45)
+    XCTAssertEqual(store.allAccountsTokenActivity.activity?.lifetimeTokens, 123)
+
+    let restarted = SwitchGPTAppStore(quotaReader: reader, persistence: persistence)
+    XCTAssertEqual(restarted.accounts.first?.id, account.id)
+    XCTAssertEqual(restarted.allAccountsTokenActivity.activity?.lifetimeTokens, 123)
+    XCTAssertTrue(restarted.accounts[0].usage.tokenActivityIsStale)
+    XCTAssertTrue(restarted.accounts[0].usage.tokenActivityAttemptedAt != nil)
+
+    let zero = AccountTokenActivity(
+      lifetimeTokens: 0, peakDailyTokens: 0, longestRunningTurnSec: 0,
+      currentStreakDays: 0, longestStreakDays: 0, dailyUsageBuckets: [])
+    await reader.recover(account.id)
+    await reader.updateUsage(quotaOnly.withTokenActivity(zero))
+    await restarted.refresh()
+    XCTAssertEqual(restarted.allAccountsTokenActivity.activity?.lifetimeTokens, 0)
+    XCTAssertFalse(restarted.accounts[0].usage.tokenActivityIsStale)
+  }
+
+  @MainActor
+  func testStartupReconciliationKeepsCachedTokenActivityOnPartialRead() async throws {
+    let fixture = try DetailsFixture(responses: [])
+    defer { fixture.remove() }
+    var account = try fixture.account()
+    account.usageRefreshedAt = Date(timeIntervalSince1970: 1_800)
+    let activity = AccountTokenActivity(
+      lifetimeTokens: 40, peakDailyTokens: nil, longestRunningTurnSec: nil,
+      currentStreakDays: nil, longestStreakDays: nil, dailyUsageBuckets: nil)
+    account.usage = account.usage.withTokenActivity(activity)
+    let updatedQuota = AccountUsage(weekly: .init(usedPercent: 47, resetAt: Date()))
+    let probe = DetailsProbe(result: .success(.init(
+      identityHash: account.identityHash!, email: nil, planName: "Pro", usage: updatedQuota)))
+    let store = SwitchGPTAppStore(accountProbe: probe, initialAccounts: [account])
+
+    await store.reconcileCurrentAccountWithDesktop()
+
+    XCTAssertEqual(store.currentAccount?.usage.weekly.usedPercent, 47)
+    XCTAssertEqual(store.currentAccount?.usage.tokenActivity, activity)
+    XCTAssertEqual(store.currentAccount?.usage.tokenActivityRefreshedAt, account.usageRefreshedAt)
+    XCTAssertEqual(store.currentAccount?.usage.tokenActivityIsStale, true)
+  }
+
+  @MainActor
+  func testStartupFailureOnlyMarksTokenHistoryForTheVerifiedProfile() async throws {
+    let fixture = try DetailsFixture(responses: [])
+    defer { fixture.remove() }
+    var verified = try fixture.account(id: "verified")
+    var other = try fixture.account(id: "other", identityHash: "abcdefabcdef")
+    let activity = AccountTokenActivity(
+      lifetimeTokens: 40, peakDailyTokens: nil, longestRunningTurnSec: nil,
+      currentStreakDays: nil, longestStreakDays: nil, dailyUsageBuckets: nil)
+    verified.usage = verified.usage.withTokenActivity(activity)
+    other.usage = other.usage.withTokenActivity(activity)
+    let store = SwitchGPTAppStore(
+      accountProbe: DetailsProbe(result: .failure(.timedOut)), initialAccounts: [other, verified],
+      credentialSynchronizer: DetailsSynchronizer(accountID: verified.id))
+
+    await store.reconcileCurrentAccountWithDesktop()
+
+    XCTAssertEqual(store.currentAccountID, verified.id)
+    XCTAssertEqual(store.accounts.map(\.usage.tokenActivityIsStale), [false, true])
+    XCTAssertEqual(store.accounts.map(\.usage.tokenActivity), [activity, activity])
+  }
+}
+
+private struct DetailsProbe: ReadOnlyAccountProbing {
+  let result: Result<ReadOnlyAccountProbe, QuotaReadingError>
+  func probe(codexHomePath: String) async throws -> ReadOnlyAccountProbe { try result.get() }
+  func probeActiveProfile(authenticationFileURL: URL) async throws -> ReadOnlyAccountProbe {
+    try result.get()
+  }
+}
+
+private struct DetailsSynchronizer: ActiveAccountCredentialSynchronizing {
+  let accountID: AccountID
+  func synchronize(accounts: [AccountRecord]) throws -> AccountID? { accountID }
 }
 
 private struct DetailsReader: QuotaReading {
@@ -635,7 +746,7 @@ private struct DetailsReader: QuotaReading {
 }
 
 private actor UpdatingDetailsReader: QuotaReading {
-  let usage: AccountUsage
+  var usage: AccountUsage
   var failures: [AccountID: QuotaReadingError]
   private(set) var requests: [[AccountID]] = []
 
@@ -645,6 +756,8 @@ private actor UpdatingDetailsReader: QuotaReading {
   }
 
   func recover(_ id: AccountID) { failures.removeValue(forKey: id) }
+  func fail(_ id: AccountID) { failures[id] = .timedOut }
+  func updateUsage(_ usage: AccountUsage) { self.usage = usage }
 
   func fetchSnapshots(for accounts: [AccountRecord]) async throws -> [AccountID: AccountQuotaSnapshot] {
     await fetchSnapshotResults(for: accounts).compactMapValues { try? $0.get() }

@@ -4,7 +4,7 @@ public enum CodexTokenActivityDecoder {
   public static func decode(from data: Data) throws -> AccountTokenActivity {
     let response = try JSONDecoder().decode(Response.self, from: data)
     let summary = response.summary
-    return AccountTokenActivity(
+    let activity = AccountTokenActivity(
       lifetimeTokens: summary?.lifetimeTokens,
       peakDailyTokens: summary?.peakDailyTokens,
       longestRunningTurnSec: summary?.longestRunningTurnSec,
@@ -14,6 +14,11 @@ public enum CodexTokenActivityDecoder {
         AccountTokenActivity.DailyBucket(startDate: $0.startDate, tokens: $0.tokens)
       }
     )
+    guard activity.hasUsableData else {
+      throw DecodingError.valueNotFound(
+        AccountTokenActivity.self, .init(codingPath: [], debugDescription: "No Token activity was returned."))
+    }
+    return activity
   }
 
   private struct Response: Decodable {

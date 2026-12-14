@@ -89,7 +89,7 @@ public final class SwitchGPTAppStore {
   public var quotaRefreshFailedAccountIDs: Set<AccountID> { Set(quotaRefreshFailures.keys) }
 
   public var allAccountsTokenActivity: AllAccountsTokenActivity {
-    AllAccountsTokenActivity(accounts: accounts, excluding: quotaRefreshFailedAccountIDs)
+    AllAccountsTokenActivity(accounts: accounts)
   }
 
   public init(
@@ -428,34 +428,44 @@ public final class SwitchGPTAppStore {
   /// isolated account must never imply that the desktop client switched to that account.
   public func reconcileCurrentAccountWithDesktop() async {
     guard !activity.isBusy else { return }
-    synchronizeActiveAccountCredentials()
+    let synchronizedAccountID = synchronizeActiveAccountCredentials()
     let activeHome = FileManager.default.homeDirectoryForCurrentUser
       .appendingPathComponent(".codex", isDirectory: true)
+    let requestedAccounts = accounts
+    let startedAt = Date()
 
     do {
       let activeProbe = try await accountProbe.probeActiveProfile(
         authenticationFileURL: activeHome.appendingPathComponent("auth.json"))
-      guard let index = accounts.firstIndex(where: { $0.identityHash == activeProbe.identityHash })
+      guard let requested = requestedAccounts.first(where: { $0.identityHash == activeProbe.identityHash }),
+        let index = accounts.firstIndex(where: {
+          $0.id == requested.id && $0.source == requested.source && $0.identityHash == requested.identityHash
+        })
       else { return }
 
       let previous = accounts[index]
-      accounts[index] = AccountRecord(
-        id: previous.id,
-        displayName: previous.displayName,
-        email: activeProbe.email ?? previous.email,
-        detail: previous.detail,
-        planName: activeProbe.planName,
-        symbolName: previous.symbolName,
-        accent: previous.accent,
-        usage: activeProbe.usage,
-        source: previous.source,
-        identityHash: previous.identityHash,
-        usageRefreshedAt: Date()
-      )
+      accounts[index] = applyingRefresh(
+        AccountQuotaSnapshot(email: activeProbe.email, planName: activeProbe.planName, usage: activeProbe.usage),
+        to: previous, startedAt: startedAt)
       currentAccountID = previous.id
-      quotaRefreshFailures.removeValue(forKey: previous.id)
+      if previous.usageRefreshedAt.map({ $0 <= startedAt }) ?? true {
+        quotaRefreshFailures.removeValue(forKey: previous.id)
+      }
       _ = persistState()
     } catch {
+      if let synchronizedAccountID,
+        let requested = requestedAccounts.first(where: { $0.id == synchronizedAccountID }),
+        let index = accounts.firstIndex(where: {
+          $0.id == requested.id && $0.source == requested.source && $0.identityHash == requested.identityHash
+        })
+      {
+        let previous = accounts[index]
+        let updated = applyingRefresh(nil, to: previous, startedAt: startedAt)
+        if updated != previous {
+          accounts[index] = updated
+          _ = persistState()
+        }
+      }
       NSLog(
         "[SwitchGPT/account] active account reconciliation failed: %@",
         AccountReportError.safe(error).code
@@ -548,65 +558,53 @@ public final class SwitchGPTAppStore {
     let results = await QuotaRefreshTrace.$current.withValue(trace) {
       await quotaReader.fetchSnapshotResults(for: accounts)
     }
-    let applicableAccounts = accounts.filter { current in
-      guard let requested = requestedAccounts[current.id],
-        current.source == requested.source, current.identityHash == requested.identityHash
-      else { return false }
-      return current.usageRefreshedAt.map { $0 <= startedAt } ?? true
-    }
-    var snapshots: [AccountID: AccountQuotaSnapshot] = [:]
-    for account in applicableAccounts {
-      switch results[account.id] {
-      case .success(let snapshot):
-        snapshots[account.id] = snapshot
-        quotaRefreshFailures.removeValue(forKey: account.id)
-      case .failure(let error):
-        quotaRefreshFailures[account.id] = error
-      case nil:
-        quotaRefreshFailures[account.id] = .missingRateLimit
+    var updatedCount = 0
+    var failedCount = 0
+    var partialCount = 0
+    var didChangeAccounts = false
+    for index in accounts.indices {
+      let account = accounts[index]
+      guard let requested = requestedAccounts[account.id],
+        account.source == requested.source, account.identityHash == requested.identityHash
+      else { continue }
+      let result = results[account.id] ?? .failure(.missingRateLimit)
+      let updated = applyingRefresh(try? result.get(), to: account, startedAt: startedAt)
+      if updated != account {
+        accounts[index] = updated
+        didChangeAccounts = true
       }
-    }
-    let failedCount = applicableAccounts.count - snapshots.count
-    let partialCount = applicableAccounts.count { account in
-      guard case .codexHome = account.source else { return false }
-      return snapshots[account.id]?.usage.hasUnavailableDetails == true
+      // Token history can be updated independently of a newer quota snapshot.
+      guard account.usageRefreshedAt.map({ $0 <= startedAt }) ?? true else { continue }
+      switch result {
+      case .success:
+        updatedCount += 1
+        quotaRefreshFailures.removeValue(forKey: account.id)
+        if case .codexHome = account.source, updated.usage.hasUnavailableDetails {
+          partialCount += 1
+        }
+      case .failure(let error):
+        failedCount += 1
+        quotaRefreshFailures[account.id] = error
+      }
     }
     let hasUnavailableDetails = partialCount > 0
 
-    guard !snapshots.isEmpty else {
+    guard updatedCount > 0 else {
+      let saved = !didChangeAccounts || persistState(trace: trace)
       trace.batchFinished(updated: 0, failed: failedCount)
-      if reportsActivity {
+      if reportsActivity, saved {
         activity = .failure(message: "Could not refresh usage")
       }
       return
     }
 
-    accounts = accounts.map { account in
-      var updated = account
-      if let snapshot = snapshots[account.id] {
-        updated = AccountRecord(
-          id: account.id,
-          displayName: account.displayName,
-          email: snapshot.email ?? account.email,
-          detail: account.detail,
-          planName: snapshot.planName,
-          symbolName: account.symbolName,
-          accent: account.accent,
-          usage: snapshot.usage,
-          source: account.source,
-          identityHash: account.identityHash,
-          usageRefreshedAt: startedAt
-        )
-      }
-      return updated
-    }
-    if snapshots.count == accounts.count && snapshots.count == requestedAccounts.count
+    if updatedCount == accounts.count && updatedCount == requestedAccounts.count
       && !hasUnavailableDetails
     {
       lastRefreshedAt = startedAt
     }
     if persistState(trace: trace) {
-      trace.batchFinished(updated: snapshots.count, failed: failedCount, partial: partialCount)
+      trace.batchFinished(updated: updatedCount, failed: failedCount, partial: partialCount)
       if reportsActivity {
         if failedCount == 0 && hasUnavailableDetails {
           activity = .partial(
@@ -616,13 +614,13 @@ public final class SwitchGPTAppStore {
         } else {
           let accountWord = failedCount == 1 ? "account" : "accounts"
           activity = .partial(
-            message: "Updated \(snapshots.count) of \(accounts.count) accounts. "
+            message: "Updated \(updatedCount) of \(accounts.count) accounts. "
               + "\(failedCount) \(accountWord) kept previous usage."
           )
         }
       }
     } else {
-      trace.batchFinished(updated: 0, failed: failedCount + snapshots.count)
+      trace.batchFinished(updated: 0, failed: failedCount + updatedCount)
     }
   }
 
@@ -672,41 +670,36 @@ public final class SwitchGPTAppStore {
         activity = .failure(message: "Could not refresh the selected account")
         return false
       }
-      if accounts[index].usageRefreshedAt.map({ $0 > startedAt }) == true {
+      let previous = accounts[index]
+      let updated = applyingRefresh(snapshot, to: previous, startedAt: startedAt)
+      accounts[index] = updated
+      if previous.usageRefreshedAt.map({ $0 > startedAt }) == true {
+        guard updated == previous || persistState(trace: trace.forAccount(1)) else { return false }
         refreshed = true
-        activity = .success(message: "Selected account refreshed")
+        partial = updated.usage.hasUnavailableDetails
+        activity = partial
+          ? .partial(message: "Quota updated; some token activity or reset-credit details are unavailable.")
+          : .success(message: "Selected account refreshed")
         return true
       }
-      guard let snapshot else {
+      guard snapshot != nil else {
         if case .failure(let error) = result {
           quotaRefreshFailures[accountID] = error
         } else {
           quotaRefreshFailures[accountID] = .missingRateLimit
         }
-        activity = .failure(message: "Could not refresh the selected account")
+        if updated == previous || persistState(trace: trace.forAccount(1)) {
+          activity = .failure(message: "Could not refresh the selected account")
+        }
         return false
       }
 
-      let previous = accounts[index]
       let hasUnavailableDetails: Bool
       if case .codexHome = previous.source {
-        hasUnavailableDetails = snapshot.usage.hasUnavailableDetails
+        hasUnavailableDetails = updated.usage.hasUnavailableDetails
       } else {
         hasUnavailableDetails = false
       }
-      accounts[index] = AccountRecord(
-        id: previous.id,
-        displayName: previous.displayName,
-        email: snapshot.email ?? previous.email,
-        detail: previous.detail,
-        planName: snapshot.planName,
-        symbolName: previous.symbolName,
-        accent: previous.accent,
-        usage: snapshot.usage,
-        source: previous.source,
-        identityHash: previous.identityHash,
-        usageRefreshedAt: startedAt
-      )
       if persistState(trace: trace.forAccount(1)) {
         refreshed = true
         partial = hasUnavailableDetails
@@ -718,24 +711,57 @@ public final class SwitchGPTAppStore {
       }
       return false
     } catch {
-      if let current = accounts.first(where: { $0.id == accountID }),
-        current.source == account.source, current.identityHash == account.identityHash,
-        current.usageRefreshedAt.map({ $0 <= startedAt }) ?? true
-      {
-        quotaRefreshFailures[accountID] = error as? QuotaReadingError ?? .invalidProtocolResponse
+      if let index = accounts.firstIndex(where: {
+        $0.id == accountID && $0.source == account.source && $0.identityHash == account.identityHash
+      }) {
+        let current = accounts[index]
+        if current.usageRefreshedAt.map({ $0 <= startedAt }) ?? true {
+          quotaRefreshFailures[accountID] = error as? QuotaReadingError ?? .invalidProtocolResponse
+        }
+        let updated = applyingRefresh(nil, to: current, startedAt: startedAt)
+        if updated != current {
+          accounts[index] = updated
+          guard persistState(trace: trace.forAccount(1)) else { return false }
+        }
       }
       activity = .failure(message: "Could not refresh the selected account")
       return false
     }
   }
 
-  private func synchronizeActiveAccountCredentials(trace: QuotaRefreshTrace? = nil) {
+  private func applyingRefresh(
+    _ snapshot: AccountQuotaSnapshot?, to account: AccountRecord, startedAt: Date
+  ) -> AccountRecord {
+    let replaceQuota = account.usageRefreshedAt.map { $0 <= startedAt } ?? true
+    let usage: AccountUsage
+    if case .codexHome = account.source {
+      usage = account.usage.applyingTokenActivityAttempt(
+        from: snapshot?.usage, at: startedAt, previousUsageRefreshedAt: account.usageRefreshedAt,
+        replaceQuota: replaceQuota)
+    } else {
+      usage = replaceQuota ? snapshot?.usage ?? account.usage : account.usage
+    }
+    guard let snapshot, replaceQuota else {
+      var updated = account
+      updated.usage = usage
+      return updated
+    }
+    return AccountRecord(
+      id: account.id, displayName: account.displayName, email: snapshot.email ?? account.email,
+      detail: account.detail, planName: snapshot.planName, symbolName: account.symbolName,
+      accent: account.accent, usage: usage, source: account.source,
+      identityHash: account.identityHash, usageRefreshedAt: startedAt)
+  }
+
+  @discardableResult
+  private func synchronizeActiveAccountCredentials(trace: QuotaRefreshTrace? = nil) -> AccountID? {
     let start = ContinuousClock.now
     trace?.event(.credentialSync, .started)
     do {
       if let accountID = try credentialSynchronizer.synchronize(accounts: accounts) {
         currentAccountID = accountID
         trace?.event(.credentialSync, .succeeded, since: start)
+        return accountID
       } else {
         trace?.event(.credentialSync, .unavailable, since: start)
       }
@@ -747,6 +773,7 @@ public final class SwitchGPTAppStore {
         NSLog("[SwitchGPT/account] active credential synchronization failed: %@", AccountReportError.safe(error).code)
       }
     }
+    return nil
   }
 
   public func refreshIfStale(
@@ -771,7 +798,8 @@ public final class SwitchGPTAppStore {
     do {
       let merged = try backgroundUsageStore.overlay(on: accounts)
       if merged.accounts != accounts {
-        for (previous, updated) in zip(accounts, merged.accounts) where previous != updated {
+        for (previous, updated) in zip(accounts, merged.accounts)
+        where previous.usageRefreshedAt != updated.usageRefreshedAt {
           quotaRefreshFailures.removeValue(forKey: updated.id)
         }
         accounts = merged.accounts

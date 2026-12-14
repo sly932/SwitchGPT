@@ -10,25 +10,49 @@ trap 'rm -rf "$check_directory"' EXIT
 python3 - "$check_directory/check.swift" <<'PY'
 from pathlib import Path
 import re, sys
-source = Path('Tests/SwitchGPTSafetyCoreTests/AccountDetailsReliabilityTests.swift').read_text()
-source = source.replace('import XCTest', '''
+suite_names = ['AccountDetailsReliabilityTests', 'BackgroundUsageSnapshotTests', 'BackgroundUsageRefreshTests']
+test_directory = Path('Tests/SwitchGPTSafetyCoreTests')
+sources = [(test_directory / f'{suite}.swift').read_text() for suite in suite_names]
+source = '\n'.join(sources).replace('import XCTest', '')
+source += '''
+import Foundation
 class XCTestCase {}
 func XCTAssertEqual<T: Equatable>(_ actual: T, _ expected: T) {
   precondition(actual == expected, "Expected \\(expected), got \\(actual)")
 }
 func XCTAssertNil(_ value: Any?) { precondition(value == nil, "Expected nil") }
 func XCTAssertTrue(_ value: Bool) { precondition(value, "Expected true") }
+func XCTAssertFalse(_ value: Bool) { precondition(!value, "Expected false") }
+func XCTUnwrap<T>(_ value: T?) throws -> T {
+  guard let value else { preconditionFailure("Expected a value") }
+  return value
+}
+func XCTAssertThrowsError<T>(_ expression: @autoclosure () throws -> T, _ check: (Error) -> Void = { _ in }) {
+  do {
+    _ = try expression()
+    preconditionFailure("Expected an error")
+  } catch {
+    check(error)
+  }
+}
 func XCTFail(_ message: String) { preconditionFailure(message) }
-''')
-methods = re.findall(r'func (test\w+)\(\) async throws', source)
-assert len(methods) == 35, 'Update runner when adding or changing reliability cases'
-calls = '\n'.join(f'    try await tests.{name}()\n    print("PASS: {name}")\n    fflush(nil)' for name in methods)
+'''
+calls = []
+number_of_tests = 0
+for index, (suite, suite_source) in enumerate(zip(suite_names, sources)):
+    methods = re.findall(r'func (test\w+)\(\)( async)?( throws)?\s*\{', suite_source)
+    assert len(methods) == len(re.findall(r'func test\w+\(', suite_source)), f'Update runner for {suite}'
+    calls.append(f'    let suite{index} = {suite}()')
+    for name, is_async, throws in methods:
+        prefix = ('try ' if throws else '') + ('await ' if is_async else '')
+        calls.extend([f'    {prefix}suite{index}.{name}()', f'    print("PASS: {name}")', '    fflush(nil)'])
+    number_of_tests += len(methods)
 source += '''
 @main struct DetailsRegressionCheck {
   @MainActor static func main() async throws {
-    let tests = AccountDetailsReliabilityTests()
-''' + calls + '''
-    print("PASS: 35 account-details reliability cases (standalone Swift assertions)")
+''' + '\n'.join(calls) + f'''
+    print("PASS: {number_of_tests} account-details and background usage cases (standalone Swift assertions)")
+''' + '''
   }
 }
 '''

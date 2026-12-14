@@ -2,30 +2,102 @@ import XCTest
 @testable import SwitchGPTAppCore
 
 final class AllAccountsTokenActivityTests: XCTestCase {
-  func testSumsEveryMetricAndDailyRecordsAcrossAccounts() {
+  func testUsesDailyTotalsAndActualLongestTurnAcrossAccounts() {
     let first = account("first", activity: activity(100, peak: 70, seconds: 60, current: 2, longest: 4,
-      days: [.init(startDate: "2026-10-08", tokens: 20),
+      days: [.init(startDate: "2026-10-07", tokens: 0),
+        .init(startDate: "2026-10-08", tokens: 20),
         .init(startDate: "2026-10-09", tokens: 50)]))
     let second = account("second", activity: activity(200, peak: 80, seconds: 120, current: 3, longest: 5,
       days: [.init(startDate: "2026-10-07", tokens: 0),
         .init(startDate: "2026-10-08", tokens: 30)]))
-    let summary = AllAccountsTokenActivity(accounts: [first, second])
-    XCTAssertEqual(summary.activity, activity(300, peak: 150, seconds: 180, current: 5, longest: 9,
+    let summary = AllAccountsTokenActivity(accounts: [first, second], now: date("2026-10-09"))
+    XCTAssertEqual(summary.activity, activity(300, peak: 50, seconds: 120, current: 2, longest: 2,
       days: [.init(startDate: "2026-10-07", tokens: 0),
         .init(startDate: "2026-10-08", tokens: 50),
         .init(startDate: "2026-10-09", tokens: 50)]))
     XCTAssertEqual(summary.contributingAccountCount, 2)
     XCTAssertFalse(summary.hasMissingData)
+    XCTAssertFalse(summary.currentStreakIsLowerBound)
   }
 
-  func testExcludesFailedAccountsEvenWhenTheyHaveOldSnapshots() {
+  func testIncludesLastSuccessfulActivityFromStaleAccounts() {
     let healthy = account("healthy", activity: activity(100))
-    let failed = account("failed", activity: activity(9_000))
-    let summary = AllAccountsTokenActivity(accounts: [healthy, failed], excluding: [failed.id])
-    XCTAssertEqual(summary.activity?.lifetimeTokens, 100)
-    XCTAssertEqual(summary.eligibleAccountCount, 1)
-    XCTAssertEqual(summary.excludedAccountCount, 1)
-    XCTAssertEqual(summary.contributingAccountCount, 1)
+    let stale = account("stale", activity: activity(9_000), stale: true)
+    let missing = account("missing", activity: nil)
+    let summary = AllAccountsTokenActivity(accounts: [healthy, stale, missing])
+    XCTAssertEqual(summary.activity?.lifetimeTokens, 9_100)
+    XCTAssertEqual(summary.accountCount, 3)
+    XCTAssertEqual(summary.contributingAccountCount, 2)
+    XCTAssertTrue(summary.hasStaleTokenActivity)
+  }
+
+  func testPeakUsesTheRenderedDateRangeAndLongestStreakUsesReturnedHistory() {
+    let first = account("first", activity: activity(0, peak: 10_000, days: [
+      .init(startDate: "2025-12-06", tokens: 9_000),
+      .init(startDate: "2025-12-07", tokens: 9_000),
+      .init(startDate: "2025-12-08", tokens: 30),
+      .init(startDate: "2026-12-11", tokens: 20),
+      .init(startDate: "2026-12-12", tokens: 10_000),
+    ]))
+    let summary = AllAccountsTokenActivity(accounts: [first], now: date("2026-12-11"))
+    XCTAssertEqual(summary.activityCalendar.key(for: summary.activityCalendar.firstWeekStart),
+      "2025-12-08")
+    XCTAssertEqual(summary.activity?.peakDailyTokens, 30)
+    XCTAssertEqual(summary.activity?.longestStreakDays, 3)
+    XCTAssertEqual(summary.activity?.currentStreakDays, 1)
+    XCTAssertTrue(summary.currentStreakIsLowerBound)
+  }
+
+  func testCurrentStreakCrossesUtcYearsAndRemainsUnknownAfterMissingRecentDays() {
+    let first = account("first", activity: activity(0, days: [
+      .init(startDate: "2026-12-29", tokens: 0),
+      .init(startDate: "2026-12-30", tokens: 20),
+      .init(startDate: "2027-01-01", tokens: 10),
+    ]))
+    let second = account("second", activity: activity(0, days: [
+      .init(startDate: "2026-12-31", tokens: 30),
+    ]))
+    let summary = AllAccountsTokenActivity(accounts: [first, second], now: date("2027-01-02"))
+    XCTAssertEqual(summary.activity?.currentStreakDays, 3)
+    XCTAssertEqual(summary.activity?.longestStreakDays, 3)
+    XCTAssertTrue(summary.currentStreakIsLowerBound)
+
+    let afterGap = AllAccountsTokenActivity(accounts: [first, second], now: date("2027-01-03"))
+    XCTAssertNil(afterGap.activity?.currentStreakDays)
+    XCTAssertEqual(afterGap.activity?.longestStreakDays, 3)
+    XCTAssertFalse(afterGap.currentStreakIsLowerBound)
+  }
+
+  func testExplicitZeroIsDifferentFromMissingDailyRecords() {
+    let zeros = account("zeros", activity: activity(0, days: [
+      .init(startDate: "2026-12-10", tokens: 0), .init(startDate: "2026-12-11", tokens: 0),
+    ]))
+    let confirmed = AllAccountsTokenActivity(accounts: [zeros], now: date("2026-12-11"))
+    XCTAssertEqual(confirmed.activity?.peakDailyTokens, 0)
+    XCTAssertEqual(confirmed.activity?.longestStreakDays, 0)
+    XCTAssertEqual(confirmed.activity?.currentStreakDays, 0)
+
+    let missing = account("missing", activity: activity(nil, days: []))
+    let partial = AllAccountsTokenActivity(accounts: [zeros, missing], now: date("2026-12-11"))
+    XCTAssertEqual(partial.activity?.peakDailyTokens, 0)
+    XCTAssertNil(partial.activity?.currentStreakDays)
+    XCTAssertTrue(partial.hasMissingData)
+    XCTAssertFalse(partial.hasStaleTokenActivity)
+  }
+
+  func testFixedColorBandsAtEveryTokenThreshold() {
+    let thresholdsByMode: [(TokenActivityColorScale, [Int])] = [
+      (.daily, [50_000_000, 300_000_000, 1_000_000_000]),
+      (.weekly, [200_000_000, 1_500_000_000, 5_000_000_000]),
+      (.cumulative, [1_000_000_000, 5_000_000_000, 20_000_000_000]),
+    ]
+    for (mode, thresholds) in thresholdsByMode {
+      XCTAssertEqual(mode.thresholds, thresholds)
+      for (band, threshold) in thresholds.enumerated() {
+        XCTAssertEqual(mode.colorBand(for: threshold - 1), band)
+        XCTAssertEqual(mode.colorBand(for: threshold), band + 1)
+      }
+    }
   }
 
   func testUnknownValuesStayUnknownAndPartialDataIsIdentified() {
@@ -35,12 +107,11 @@ final class AllAccountsTokenActivityTests: XCTestCase {
     XCTAssertEqual(summary.activity?.lifetimeTokens, 0)
     XCTAssertNil(summary.activity?.peakDailyTokens)
     XCTAssertNil(summary.activity?.dailyUsageBuckets)
-    XCTAssertEqual(summary.eligibleAccountCount, 2)
+    XCTAssertEqual(summary.accountCount, 2)
     XCTAssertEqual(summary.contributingAccountCount, 1)
     XCTAssertTrue(summary.hasMissingData)
     XCTAssertNil(AllAccountsTokenActivity(accounts: [missing]).activity)
     XCTAssertNil(AllAccountsTokenActivity(accounts: []).activity)
-    XCTAssertNil(AllAccountsTokenActivity(accounts: [partial], excluding: [partial.id]).activity)
   }
 
   func testDuplicateDateWithinOneAccountUsesLatestValueBeforeSummingAccounts() {
@@ -53,6 +124,7 @@ final class AllAccountsTokenActivityTests: XCTestCase {
       [.init(startDate: "2026-10-09", tokens: 50)])
     let emptyDays = account("empty", activity: activity(0, days: []))
     XCTAssertEqual(AllAccountsTokenActivity(accounts: [emptyDays]).activity?.dailyUsageBuckets, [])
+    XCTAssertNil(AllAccountsTokenActivity(accounts: [emptyDays]).activity?.peakDailyTokens)
   }
 
   @MainActor
@@ -75,14 +147,14 @@ final class AllAccountsTokenActivityTests: XCTestCase {
     await reader.set(snapshots: [first.id: snapshot(150)])
     await store.refresh()
     XCTAssertEqual(store.accounts[1].usage.tokenActivity?.lifetimeTokens, 200)
-    XCTAssertEqual(store.allAccountsTokenActivity.activity?.lifetimeTokens, 150)
-    XCTAssertEqual(store.allAccountsTokenActivity.excludedAccountCount, 1)
+    XCTAssertEqual(store.allAccountsTokenActivity.activity?.lifetimeTokens, 350)
+    XCTAssertFalse(store.allAccountsTokenActivity.hasStaleTokenActivity)
 
     await reader.set(snapshots: [second.id: snapshot(250)])
     let refreshed = await store.refreshAccount(second.id)
     XCTAssertTrue(refreshed)
     XCTAssertEqual(store.allAccountsTokenActivity.activity?.lifetimeTokens, 400)
-    XCTAssertEqual(store.allAccountsTokenActivity.excludedAccountCount, 0)
+    XCTAssertFalse(store.allAccountsTokenActivity.hasStaleTokenActivity)
     store.removeMockAccount(second.id)
     XCTAssertEqual(store.allAccountsTokenActivity.activity?.lifetimeTokens, 150)
     let finalCalls = await reader.calls
@@ -98,10 +170,16 @@ final class AllAccountsTokenActivityTests: XCTestCase {
       currentStreakDays: current, longestStreakDays: longest, dailyUsageBuckets: days)
   }
 
-  private func account(_ id: String, activity: AccountTokenActivity?) -> AccountRecord {
+  private func date(_ value: String) -> Date {
+    TokenActivityCalendar().date(for: value)!
+  }
+
+  private func account(_ id: String, activity: AccountTokenActivity?, stale: Bool = false) -> AccountRecord {
     .init(id: AccountID(id), displayName: id, detail: "", planName: "Plus",
       symbolName: "person", accent: .blue,
-      usage: .init(weekly: .init(usedPercent: 10, resetAt: Date()), tokenActivity: activity))
+      usage: .init(weekly: .init(usedPercent: 10, resetAt: Date()), tokenActivity: activity,
+        tokenActivityWasLoaded: activity != nil && !stale,
+        tokenActivityAttemptedAt: stale ? date("2026-12-11") : nil))
   }
 
   private func snapshot(_ tokens: Int) -> AccountQuotaSnapshot {

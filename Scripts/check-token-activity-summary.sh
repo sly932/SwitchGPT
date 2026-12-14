@@ -23,12 +23,16 @@ source += '''
 @main struct SummaryRegressionCheck {
   @MainActor static func main() async {
     let tests = AllAccountsTokenActivityTests()
-    tests.testSumsEveryMetricAndDailyRecordsAcrossAccounts()
-    tests.testExcludesFailedAccountsEvenWhenTheyHaveOldSnapshots()
+    tests.testUsesDailyTotalsAndActualLongestTurnAcrossAccounts()
+    tests.testIncludesLastSuccessfulActivityFromStaleAccounts()
+    tests.testPeakUsesTheRenderedDateRangeAndLongestStreakUsesReturnedHistory()
+    tests.testCurrentStreakCrossesUtcYearsAndRemainsUnknownAfterMissingRecentDays()
+    tests.testExplicitZeroIsDifferentFromMissingDailyRecords()
+    tests.testFixedColorBandsAtEveryTokenThreshold()
     tests.testUnknownValuesStayUnknownAndPartialDataIsIdentified()
     tests.testDuplicateDateWithinOneAccountUsesLatestValueBeforeSummingAccounts()
     await tests.testSummaryNeverFetchesAndFollowsBothExistingRefreshPathsAndRemoval()
-    print("PASS: 5 token summary regression cases (standalone Swift assertions)")
+    print("PASS: 9 token summary regression cases (standalone Swift assertions)")
   }
 }
 '''

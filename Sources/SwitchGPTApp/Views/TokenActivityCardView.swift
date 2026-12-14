@@ -7,14 +7,16 @@ struct TokenActivityCardView: View {
   private let subtitle: String
   private let badge: String
   private let wasLoaded: Bool
+  private let hasStaleTokenActivity: Bool
   private let allAccounts: AllAccountsTokenActivity?
 
   init(account: AccountRecord) {
-    activity = account.usage.tokenActivity
+    activity = account.usage.tokenActivity?.hasUsableData == true ? account.usage.tokenActivity : nil
     title = L10n.string("Token 活动")
     subtitle = L10n.string("当前所选账号的 Codex 用量")
     badge = L10n.string("Codex 账号用量")
     wasLoaded = account.usage.tokenActivityWasLoaded
+    hasStaleTokenActivity = account.usage.tokenActivityIsStale
     allAccounts = nil
   }
 
@@ -23,14 +25,13 @@ struct TokenActivityCardView: View {
     activity = allAccounts.activity
     title = L10n.string("全部账号 Token 活动")
     subtitle = L10n.format("%d 个账号 · %d 个有 Token 数据",
-      allAccounts.eligibleAccountCount, allAccounts.contributingAccountCount)
-      + (allAccounts.excludedAccountCount > 0
-        ? L10n.format(" · %d 个读取失败账号未计入", allAccounts.excludedAccountCount) : "")
+      allAccounts.accountCount, allAccounts.contributingAccountCount)
     badge = L10n.string("全部账号汇总")
     wasLoaded = true
+    hasStaleTokenActivity = allAccounts.hasStaleTokenActivity
   }
 
-  @State private var mode: ActivityMode = .daily
+  @State private var mode: TokenActivityColorScale = .daily
   @State private var hoveredCell: String?
   @Environment(\.colorScheme) private var colorScheme
 
@@ -48,6 +49,13 @@ struct TokenActivityCardView: View {
         Text(badge)
           .font(.system(size: 11))
           .foregroundStyle(.tertiary)
+      }
+
+      if hasStaleTokenActivity {
+        Text(L10n.string(allAccounts == nil
+          ? "Token 数据未更新，显示上次成功结果。" : "部分账号的 Token 数据未更新。"))
+          .font(.system(size: 11))
+          .foregroundStyle(.secondary)
       }
 
       if let activity {
@@ -69,7 +77,7 @@ struct TokenActivityCardView: View {
           if allAccounts.hasMissingData {
             Text("部分指标或每日记录未返回，仅汇总已有数据。")
           }
-          Text("各指标为账号对应数值之和，峰值、单轮时长和连续天数均直接相加。")
+          Text(L10n.string("单日峰值取热力图中最高的当日合计。连续天数按已记录的活动日期计算。"))
           Text("随其他位置的用量刷新更新。")
         }
         .font(.system(size: 11))
@@ -142,8 +150,8 @@ struct TokenActivityCardView: View {
           .font(.system(size: 14, weight: .semibold))
         Spacer()
         Picker("统计方式", selection: $mode) {
-          ForEach(ActivityMode.allCases) { option in
-            Text(L10n.string(option.rawValue)).tag(option)
+          ForEach(TokenActivityColorScale.allCases, id: \.self) { option in
+            Text(option.localizedTitle).tag(option)
           }
         }
         .pickerStyle(.segmented)
@@ -167,17 +175,15 @@ struct TokenActivityCardView: View {
   }
 
   private func activityHeatmap(_ buckets: [AccountTokenActivity.DailyBucket]) -> some View {
+    let activityCalendar = allAccounts?.activityCalendar ?? TokenActivityCalendar()
     let byDate = Dictionary(
       buckets.map { ($0.startDate, $0.tokens) },
       uniquingKeysWith: { _, latest in latest })
-    let byWeek = Dictionary(uniqueKeysWithValues: weeklyPoints(buckets).map { ($0.date, $0.tokens) })
+    let byWeek = Dictionary(uniqueKeysWithValues: weeklyPoints(buckets, activityCalendar: activityCalendar)
+      .map { ($0.date, $0.tokens) })
     let cumulative = Dictionary(uniqueKeysWithValues: cumulativePoints(buckets).map { ($0.date, $0.tokens) })
-    let weeks = makeWeeks()
-    let peak: Int = switch mode {
-    case .daily: max(byDate.values.max() ?? 0, 1)
-    case .weekly: max(byWeek.values.max() ?? 0, 1)
-    case .cumulative: max(cumulative.values.max() ?? 0, 1)
-    }
+    let weeks = makeWeeks(activityCalendar)
+    let thresholds = mode.thresholds
 
     return VStack(alignment: .leading, spacing: 10) {
       ScrollViewReader { proxy in
@@ -195,7 +201,7 @@ struct TokenActivityCardView: View {
                     hoveredCell = date
                   } label: {
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
-                      .fill(heatColor(value, peak: peak))
+                      .fill(heatColor(value))
                       .frame(width: 14, height: 14)
                       .overlay {
                         if hoveredCell == date {
@@ -263,14 +269,14 @@ struct TokenActivityCardView: View {
 
       HStack(spacing: 5) {
         Text("未返回")
-        legendSquare(Color.primary.opacity(0.045))
+        legendSquare(heatColor(nil))
         Text("零")
-        legendSquare(Color.primary.opacity(0.09))
-        Text("少")
-        ForEach(1...4, id: \.self) { level in
-          legendSquare(ChatGPTStyle.actionBlue.opacity(Double(level) / 4))
+        legendSquare(heatColor(0))
+        ForEach(0...thresholds.count, id: \.self) { level in
+          let lowerBound = level == 0 ? 1 : thresholds[level - 1]
+          legendSquare(heatColor(lowerBound))
+          Text(legendRange(level: level, thresholds: thresholds))
         }
-        Text("多")
       }
       .font(.system(size: 10))
       .foregroundStyle(.secondary)
@@ -281,6 +287,13 @@ struct TokenActivityCardView: View {
     RoundedRectangle(cornerRadius: 3, style: .continuous)
       .fill(color)
       .frame(width: 11, height: 11)
+  }
+
+  private func legendRange(level: Int, thresholds: [Int]) -> String {
+    if level == 0 { return "<\(compactNumber(thresholds[0]))" }
+    let lowerBound = compactNumber(thresholds[level - 1])
+    if level == thresholds.count { return "≥\(lowerBound)" }
+    return "\(lowerBound)–<\(compactNumber(thresholds[level]))"
   }
 
   private var chartExplanation: String {
@@ -306,7 +319,11 @@ struct TokenActivityCardView: View {
   }
 
   private func metrics(for activity: AccountTokenActivity) -> [Metric] {
-    [
+    let currentStreak = activity.currentStreakDays.map { days in
+      L10n.format(allAccounts?.currentStreakIsLowerBound == true ? "至少 %d 天" : "%d days", days)
+    }
+    let unknownStreak = allAccounts == nil ? L10n.string("暂无数据") : L10n.string("无法确认")
+    return [
       Metric(
         title: L10n.string("累计 Token 数"), value: compactNumber(activity.lifetimeTokens),
         accessibilityValue: activity.lifetimeTokens.map(numberString) ?? L10n.string("暂无数据")),
@@ -317,40 +334,35 @@ struct TokenActivityCardView: View {
         title: L10n.string("最长单轮时长"), value: durationString(activity.longestRunningTurnSec),
         accessibilityValue: durationString(activity.longestRunningTurnSec)),
       Metric(
-        title: L10n.string("当前连续天数"), value: activity.currentStreakDays.map { L10n.format("%d days", $0) } ?? "—",
-        accessibilityValue: activity.currentStreakDays.map { L10n.format("%d days", $0) } ?? L10n.string("暂无数据")),
+        title: L10n.string("当前连续天数"),
+        value: currentStreak ?? (allAccounts == nil ? "—" : unknownStreak),
+        accessibilityValue: currentStreak ?? unknownStreak),
       Metric(
-        title: L10n.string("最长连续天数"), value: activity.longestStreakDays.map { L10n.format("%d days", $0) } ?? "—",
+        title: L10n.string(allAccounts == nil ? "最长连续天数" : "最长已记录连续天数"),
+        value: activity.longestStreakDays.map { L10n.format("%d days", $0) } ?? "—",
         accessibilityValue: activity.longestStreakDays.map { L10n.format("%d days", $0) } ?? L10n.string("暂无数据")),
     ]
   }
 
-  private func heatColor(_ tokens: Int?, peak: Int) -> Color {
+  private func heatColor(_ tokens: Int?) -> Color {
     guard let tokens else { return Color.primary.opacity(0.045) }
     guard tokens > 0 else { return Color.primary.opacity(0.09) }
-    let fraction = Double(tokens) / Double(peak)
-    switch fraction {
-    case ..<0.25: return ChatGPTStyle.actionBlue.opacity(0.25)
-    case ..<0.5: return ChatGPTStyle.actionBlue.opacity(0.45)
-    case ..<0.75: return ChatGPTStyle.actionBlue.opacity(0.7)
+    switch mode.colorBand(for: tokens) {
+    case 0: return ChatGPTStyle.actionBlue.opacity(0.25)
+    case 1: return ChatGPTStyle.actionBlue.opacity(0.45)
+    case 2: return ChatGPTStyle.actionBlue.opacity(0.7)
     default: return ChatGPTStyle.actionBlue
     }
   }
 
-  private func makeWeeks() -> [Week] {
-    var calendar = Calendar(identifier: .gregorian)
-    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-    calendar.firstWeekday = 2
-    let today = calendar.startOfDay(for: Date())
-    let oneYearAgo = calendar.date(byAdding: .day, value: -364, to: today)!
-    let firstWeek = calendar.dateInterval(of: .weekOfYear, for: oneYearAgo)!.start
-    let lastWeek = calendar.dateInterval(of: .weekOfYear, for: today)!.start
+  private func makeWeeks(_ activityCalendar: TokenActivityCalendar) -> [Week] {
+    let calendar = activityCalendar.calendar
     var result: [Week] = []
-    var start = firstWeek
+    var start = activityCalendar.firstWeekStart
     var previousMonth = 0
-    while start <= lastWeek {
+    while start <= activityCalendar.lastWeekStart {
       let days = (0..<7).map { offset in
-        dateKey(calendar.date(byAdding: .day, value: offset, to: start)!, calendar: calendar)
+        activityCalendar.key(for: calendar.date(byAdding: .day, value: offset, to: start)!)
       }
       let month = calendar.component(.month, from: start)
       let label = month == previousMonth ? "" : L10n.month(month)
@@ -361,18 +373,18 @@ struct TokenActivityCardView: View {
     return result
   }
 
-  private func weeklyPoints(_ buckets: [AccountTokenActivity.DailyBucket]) -> [ChartPoint] {
-    var calendar = Calendar(identifier: .gregorian)
-    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-    calendar.firstWeekday = 2
+  private func weeklyPoints(_ buckets: [AccountTokenActivity.DailyBucket],
+    activityCalendar: TokenActivityCalendar) -> [ChartPoint]
+  {
+    let calendar = activityCalendar.calendar
     let byDate = Dictionary(
       buckets.map { ($0.startDate, $0.tokens) },
       uniquingKeysWith: { _, latest in latest })
     var totals: [String: Int] = [:]
     for (day, tokens) in byDate {
-      guard let date = parseDate(day, calendar: calendar) else { continue }
+      guard let date = activityCalendar.date(for: day) else { continue }
       let weekStart = calendar.dateInterval(of: .weekOfYear, for: date)!.start
-      totals[dateKey(weekStart, calendar: calendar), default: 0] += tokens
+      totals[activityCalendar.key(for: weekStart), default: 0] += tokens
     }
     return totals.keys.sorted().map { ChartPoint(date: $0, tokens: totals[$0] ?? 0) }
   }
@@ -386,19 +398,6 @@ struct TokenActivityCardView: View {
       total += byDate[date] ?? 0
       return ChartPoint(date: date, tokens: total)
     }
-  }
-
-  private func parseDate(_ value: String, calendar: Calendar) -> Date? {
-    let parts = value.split(separator: "-")
-    guard parts.count == 3, let year = Int(parts[0]), let month = Int(parts[1]),
-      let day = Int(parts[2])
-    else { return nil }
-    return calendar.date(from: DateComponents(year: year, month: month, day: day))
-  }
-
-  private func dateKey(_ date: Date, calendar: Calendar) -> String {
-    let parts = calendar.dateComponents([.year, .month, .day], from: date)
-    return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
   }
 
   private func numberString(_ value: Int) -> String {
@@ -455,11 +454,14 @@ struct TokenActivityCardView: View {
       value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
     }
   }
+}
 
-  private enum ActivityMode: String, CaseIterable, Identifiable {
-    case daily = "每日"
-    case weekly = "每周"
-    case cumulative = "累计"
-    var id: String { rawValue }
+private extension TokenActivityColorScale {
+  var localizedTitle: String {
+    switch self {
+    case .daily: L10n.string("每日")
+    case .weekly: L10n.string("每周")
+    case .cumulative: L10n.string("累计")
+    }
   }
 }

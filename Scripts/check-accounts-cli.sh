@@ -36,8 +36,9 @@ source += '''
     try await tests.testQuotaOmitsTokenActivityAndEncodesRemainingPercent()
     await tests.testCachedDataDoesNotCallReaderAndMissingTimestampIsNotFresh()
     await tests.testEmptyAccountsAndMissingOptionalUsage()
+    await tests.testCachedReportIncludesRetainedTokenHistoryWhileLiveUsesItsOwnResult()
     try await ReaderRegressionTests().testCodexQuotaReaderKeepsHealthyAccountWhenAnotherAccountFails()
-    print("PASS: 6 account-report and app-server regression cases (standalone Swift assertions)")
+    print("PASS: 7 account-report and app-server regression cases (standalone Swift assertions)")
   }
 }
 '''

@@ -17,13 +17,16 @@ public struct BackgroundUsageSnapshotStore: Sendable {
     self.fileURL = fileURL.standardizedFileURL
   }
 
-  /// Pass all accounts in the batch, including those whose queries failed. Each successful
-  /// result replaces only that account's older snapshot. Failed accounts keep their prior value.
+  /// Pass the saved accounts and, when refreshing a subset, the IDs actually queried.
   public func save(
     _ snapshots: [AccountID: AccountQuotaSnapshot], for accounts: [AccountRecord],
+    attemptedAccountIDs: Set<AccountID>? = nil,
     refreshedAt: Date = Date()
   ) throws {
-    guard !snapshots.isEmpty else { return }
+    let attemptedAccounts = accounts.filter {
+      Profile($0) != nil && (attemptedAccountIDs?.contains($0.id) ?? true)
+    }
+    guard !attemptedAccounts.isEmpty else { return }
     let directory = fileURL.deletingLastPathComponent()
     try FileManager.default.createDirectory(
       at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -33,14 +36,38 @@ public struct BackgroundUsageSnapshotStore: Sendable {
     var cache = try load(rebuildingInvalidContents: true)
     let profiles = Set(accounts.compactMap(Profile.init))
     cache.entries = cache.entries.filter { profiles.contains($0.value.profile) }
-    for profile in profiles {
-      guard let snapshot = snapshots[profile.id],
-        cache.entries[profile.id.rawValue].map({ $0.refreshedAt <= refreshedAt }) ?? true
-      else { continue }
-      cache.entries[profile.id.rawValue] = Entry(
-        profile: profile, email: snapshot.email, planName: snapshot.planName,
-        usage: snapshot.usage, refreshedAt: refreshedAt)
+    var failedAttempts = (cache.failedAttempts ?? [:]).filter { profiles.contains($0.value.profile) }
+    for account in attemptedAccounts {
+      guard let profile = Profile(account) else { continue }
+      let key = profile.id.rawValue
+      guard let snapshot = snapshots[profile.id] else {
+        if failedAttempts[key].map({ $0.attemptedAt < refreshedAt }) ?? true {
+          failedAttempts[key] = FailedAttempt(profile: profile, attemptedAt: refreshedAt)
+        }
+        continue
+      }
+      if failedAttempts[key].map({ $0.attemptedAt <= refreshedAt }) == true {
+        failedAttempts.removeValue(forKey: key)
+      }
+      let previous = cache.entries[key]
+      let replaceQuota = previous.map { $0.refreshedAt <= refreshedAt } ?? true
+      let previousUsage = previous.map {
+        $0.usage.mergingTokenActivity(
+          from: account.usage, usageRefreshedAt: $0.refreshedAt, otherUsageRefreshedAt: account.usageRefreshedAt)
+      } ?? account.usage
+      let usage = previousUsage.applyingTokenActivityAttempt(
+        from: snapshot.usage, at: refreshedAt,
+        previousUsageRefreshedAt: previous?.refreshedAt ?? account.usageRefreshedAt, replaceQuota: replaceQuota)
+      if var previous, !replaceQuota {
+        previous.usage = usage
+        cache.entries[key] = previous
+      } else {
+        cache.entries[key] = Entry(
+          profile: profile, email: snapshot.email, planName: snapshot.planName,
+          usage: usage, refreshedAt: refreshedAt)
+      }
     }
+    cache.failedAttempts = failedAttempts.isEmpty ? nil : failedAttempts
     if !profiles.isEmpty, profiles.allSatisfy({ profile in
       snapshots[profile.id].map { !$0.usage.hasUnavailableDetails } ?? false
     }), cache.complete.map({ $0.refreshedAt <= refreshedAt }) ?? true {
@@ -49,21 +76,34 @@ public struct BackgroundUsageSnapshotStore: Sendable {
     try write(cache, in: directory)
   }
 
-  /// Overlays newer results for the exact profile that was queried. A re-login can retain the
-  /// account ID but replace its profile directory, and must never inherit that older result.
+  /// Overlays quota and Token results for the exact profile, comparing their timestamps separately.
   public func overlay(on accounts: [AccountRecord]) throws
     -> (accounts: [AccountRecord], lastCompleteRefresh: Date?)
   {
     let cache = try load()
     let updatedAccounts = accounts.map { account in
-      guard let entry = cache.entries[account.id.rawValue], entry.profile == Profile(account),
-        account.usageRefreshedAt.map({ $0 < entry.refreshedAt }) ?? true
-      else { return account }
-      return AccountRecord(
-        id: account.id, displayName: account.displayName, email: entry.email ?? account.email,
-        detail: account.detail, planName: entry.planName, symbolName: account.symbolName,
-        accent: account.accent, usage: entry.usage, source: account.source,
-        identityHash: account.identityHash, usageRefreshedAt: entry.refreshedAt)
+      guard let profile = Profile(account) else { return account }
+      let key = profile.id.rawValue
+      var updated = account
+      if let entry = cache.entries[key], entry.profile == profile {
+        if account.usageRefreshedAt.map({ $0 < entry.refreshedAt }) ?? true {
+          let usage = entry.usage.mergingTokenActivity(
+            from: account.usage, usageRefreshedAt: entry.refreshedAt, otherUsageRefreshedAt: account.usageRefreshedAt)
+          updated = AccountRecord(
+            id: account.id, displayName: account.displayName, email: entry.email ?? account.email,
+            detail: account.detail, planName: entry.planName, symbolName: account.symbolName,
+            accent: account.accent, usage: usage, source: account.source,
+            identityHash: account.identityHash, usageRefreshedAt: entry.refreshedAt)
+        } else {
+          updated.usage = account.usage.mergingTokenActivity(
+            from: entry.usage, usageRefreshedAt: account.usageRefreshedAt, otherUsageRefreshedAt: entry.refreshedAt)
+        }
+      }
+      if let failure = cache.failedAttempts?[key], failure.profile == profile {
+        updated.usage = updated.usage.applyingTokenActivityAttempt(
+          from: nil, at: failure.attemptedAt, previousUsageRefreshedAt: updated.usageRefreshedAt)
+      }
+      return updated
     }
     let profiles = Set(accounts.compactMap(Profile.init))
     let lastCompleteRefresh = cache.complete.flatMap { complete in
@@ -151,7 +191,7 @@ public struct BackgroundUsageSnapshotStore: Sendable {
     let profile: Profile
     let email: String?
     let planName: String
-    let usage: AccountUsage
+    var usage: AccountUsage
     let refreshedAt: Date
   }
 
@@ -160,11 +200,17 @@ public struct BackgroundUsageSnapshotStore: Sendable {
     let refreshedAt: Date
   }
 
+  private struct FailedAttempt: Codable {
+    let profile: Profile
+    let attemptedAt: Date
+  }
+
   private struct Cache: Codable {
     static let currentSchemaVersion = 1
 
     var schemaVersion = currentSchemaVersion
     var entries: [String: Entry] = [:]
     var complete: Completion?
+    var failedAttempts: [String: FailedAttempt]?
   }
 }

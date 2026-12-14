@@ -173,8 +173,16 @@ public struct AccountUsage: Codable, Equatable, Hashable, Sendable {
   public let creditsWereLoaded: Bool
   public let resetCredits: RateLimitResetCreditsSummary?
   public let resetCreditsWereLoaded: Bool
+  /// Last usable Token data, including data retained after a failed refresh.
   public let tokenActivity: AccountTokenActivity?
+  /// Whether the latest Token activity attempt returned usable data.
   public let tokenActivityWasLoaded: Bool
+  public let tokenActivityRefreshedAt: Date?
+  public let tokenActivityAttemptedAt: Date?
+
+  public var tokenActivityIsStale: Bool {
+    tokenActivity?.hasUsableData == true && tokenActivityAttemptedAt != nil && !tokenActivityWasLoaded
+  }
 
   var hasUnavailableDetails: Bool {
     !tokenActivityWasLoaded
@@ -189,7 +197,9 @@ public struct AccountUsage: Codable, Equatable, Hashable, Sendable {
     resetCredits: RateLimitResetCreditsSummary? = nil,
     resetCreditsWereLoaded: Bool? = nil,
     tokenActivity: AccountTokenActivity? = nil,
-    tokenActivityWasLoaded: Bool = false
+    tokenActivityWasLoaded: Bool = false,
+    tokenActivityRefreshedAt: Date? = nil,
+    tokenActivityAttemptedAt: Date? = nil
   ) {
     self.weekly = weekly
     self.fiveHour = fiveHour
@@ -199,6 +209,8 @@ public struct AccountUsage: Codable, Equatable, Hashable, Sendable {
     self.resetCreditsWereLoaded = resetCreditsWereLoaded ?? (resetCredits != nil)
     self.tokenActivity = tokenActivity
     self.tokenActivityWasLoaded = tokenActivityWasLoaded
+    self.tokenActivityRefreshedAt = tokenActivityRefreshedAt
+    self.tokenActivityAttemptedAt = tokenActivityAttemptedAt
   }
 
   private enum CodingKeys: String, CodingKey {
@@ -210,6 +222,8 @@ public struct AccountUsage: Codable, Equatable, Hashable, Sendable {
     case resetCreditsWereLoaded
     case tokenActivity
     case tokenActivityWasLoaded
+    case tokenActivityRefreshedAt
+    case tokenActivityAttemptedAt
   }
 
   public init(from decoder: Decoder) throws {
@@ -226,9 +240,90 @@ public struct AccountUsage: Codable, Equatable, Hashable, Sendable {
     tokenActivity = try container.decodeIfPresent(AccountTokenActivity.self, forKey: .tokenActivity)
     tokenActivityWasLoaded =
       try container.decodeIfPresent(Bool.self, forKey: .tokenActivityWasLoaded) ?? false
+    tokenActivityRefreshedAt = try container.decodeIfPresent(Double.self, forKey: .tokenActivityRefreshedAt)
+      .map(Date.init(timeIntervalSince1970:))
+    tokenActivityAttemptedAt = try container.decodeIfPresent(Double.self, forKey: .tokenActivityAttemptedAt)
+      .map(Date.init(timeIntervalSince1970:))
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(weekly, forKey: .weekly)
+    try container.encodeIfPresent(fiveHour, forKey: .fiveHour)
+    try container.encodeIfPresent(credits, forKey: .credits)
+    try container.encode(creditsWereLoaded, forKey: .creditsWereLoaded)
+    try container.encodeIfPresent(resetCredits, forKey: .resetCredits)
+    try container.encode(resetCreditsWereLoaded, forKey: .resetCreditsWereLoaded)
+    try container.encodeIfPresent(tokenActivity, forKey: .tokenActivity)
+    try container.encode(tokenActivityWasLoaded, forKey: .tokenActivityWasLoaded)
+    // The saved preview's ISO-8601 encoder truncates dates to seconds. Preserve Token ordering
+    // when a successful read and a failure occur within the same second.
+    try container.encodeIfPresent(tokenActivityRefreshedAt?.timeIntervalSince1970, forKey: .tokenActivityRefreshedAt)
+    try container.encodeIfPresent(tokenActivityAttemptedAt?.timeIntervalSince1970, forKey: .tokenActivityAttemptedAt)
   }
 
   public func withTokenActivity(_ activity: AccountTokenActivity) -> AccountUsage {
+    replacingTokenActivity(activity, wasLoaded: true, refreshedAt: nil, attemptedAt: nil)
+  }
+
+  /// Apply one query result while preserving any separately newer quota or Token data.
+  func applyingTokenActivityAttempt(
+    from refreshedUsage: AccountUsage?, at attemptedAt: Date, previousUsageRefreshedAt: Date?,
+    replaceQuota: Bool = true
+  ) -> AccountUsage {
+    let activity = refreshedUsage?.tokenActivityWasLoaded == true
+      ? refreshedUsage?.usableTokenActivity : nil
+    let attempt = (refreshedUsage ?? self).replacingTokenActivity(
+      activity, wasLoaded: activity != nil, refreshedAt: activity.map { _ in attemptedAt },
+      attemptedAt: attemptedAt)
+    if refreshedUsage != nil && replaceQuota {
+      return attempt.mergingTokenActivity(
+        from: self, usageRefreshedAt: nil, otherUsageRefreshedAt: previousUsageRefreshedAt)
+    }
+    return mergingTokenActivity(
+      from: attempt, usageRefreshedAt: previousUsageRefreshedAt, otherUsageRefreshedAt: nil)
+  }
+
+  /// Combine Token history and attempt status independently of the chosen quota snapshot.
+  func mergingTokenActivity(
+    from other: AccountUsage, usageRefreshedAt: Date?, otherUsageRefreshedAt: Date?
+  ) -> AccountUsage {
+    let savedActivity = usableTokenActivity
+    let incomingActivity = other.usableTokenActivity
+    let savedSuccess = tokenSuccessDate(legacyQuotaRefreshedAt: usageRefreshedAt)
+    let incomingSuccess = other.tokenSuccessDate(legacyQuotaRefreshedAt: otherUsageRefreshedAt)
+    let savedAttempt = tokenActivityAttemptedAt ?? (tokenActivityWasLoaded ? savedSuccess : nil)
+    let incomingAttempt = other.tokenActivityAttemptedAt ?? (other.tokenActivityWasLoaded ? incomingSuccess : nil)
+    let takeIncomingActivity = incomingActivity != nil
+      && (savedActivity == nil || isLater(incomingSuccess, than: savedSuccess))
+    let takeIncomingAttempt = isLater(incomingAttempt, than: savedAttempt)
+    guard takeIncomingActivity || takeIncomingAttempt else { return self }
+
+    let activity = takeIncomingActivity ? incomingActivity : savedActivity
+    let succeededAt = takeIncomingActivity ? incomingSuccess : savedSuccess
+    let attemptedAt = takeIncomingAttempt ? incomingAttempt : savedAttempt
+    let wasLoaded = attemptedAt.map { $0 == succeededAt }
+      ?? (takeIncomingActivity ? other.tokenActivityWasLoaded : tokenActivityWasLoaded)
+    return replacingTokenActivity(
+      activity, wasLoaded: wasLoaded, refreshedAt: succeededAt, attemptedAt: attemptedAt)
+  }
+
+  private var usableTokenActivity: AccountTokenActivity? {
+    tokenActivity.flatMap { $0.hasUsableData ? $0 : nil }
+  }
+
+  private func tokenSuccessDate(legacyQuotaRefreshedAt: Date?) -> Date? {
+    guard usableTokenActivity != nil else { return nil }
+    return tokenActivityRefreshedAt ?? (tokenActivityAttemptedAt == nil ? legacyQuotaRefreshedAt : nil)
+  }
+
+  private func isLater(_ date: Date?, than other: Date?) -> Bool {
+    date.map { later in other.map { later > $0 } ?? true } ?? false
+  }
+
+  private func replacingTokenActivity(
+    _ activity: AccountTokenActivity?, wasLoaded: Bool, refreshedAt: Date?, attemptedAt: Date?
+  ) -> AccountUsage {
     AccountUsage(
       weekly: weekly,
       fiveHour: fiveHour,
@@ -237,7 +332,9 @@ public struct AccountUsage: Codable, Equatable, Hashable, Sendable {
       resetCredits: resetCredits,
       resetCreditsWereLoaded: resetCreditsWereLoaded,
       tokenActivity: activity,
-      tokenActivityWasLoaded: true
+      tokenActivityWasLoaded: wasLoaded,
+      tokenActivityRefreshedAt: refreshedAt,
+      tokenActivityAttemptedAt: attemptedAt
     )
   }
 }
@@ -260,6 +357,11 @@ public struct AccountTokenActivity: Codable, Equatable, Hashable, Sendable {
   public let currentStreakDays: Int?
   public let longestStreakDays: Int?
   public let dailyUsageBuckets: [DailyBucket]?
+
+  public var hasUsableData: Bool {
+    lifetimeTokens != nil || peakDailyTokens != nil || longestRunningTurnSec != nil
+      || currentStreakDays != nil || longestStreakDays != nil || dailyUsageBuckets?.isEmpty == false
+  }
 
   public init(
     lifetimeTokens: Int?,

@@ -63,6 +63,27 @@ final class AccountReportTests: XCTestCase {
     XCTAssertEqual(report.accounts[0].error?.code, "token_activity_unavailable")
   }
 
+  func testCachedReportIncludesRetainedTokenHistoryWhileLiveUsesItsOwnResult() async {
+    let service = AccountReportService(reader: ReportReader())
+    var saved = account("partial")
+    let activity = AccountTokenActivity(
+      lifetimeTokens: 900, peakDailyTokens: nil, longestRunningTurnSec: nil,
+      currentStreakDays: nil, longestStreakDays: nil, dailyUsageBuckets: nil)
+    saved.usage = saved.usage.withTokenActivity(activity).applyingTokenActivityAttempt(
+      from: nil, at: Date(timeIntervalSince1970: 200), previousUsageRefreshedAt: saved.usageRefreshedAt)
+
+    let cached = await service.report(accounts: [saved], includeUsage: true, cached: true)
+    XCTAssertEqual(cached.partialCount, 1)
+    XCTAssertEqual(cached.accounts[0].tokenActivityWasLoaded, false)
+    XCTAssertEqual(cached.accounts[0].usage, activity)
+    let live = await service.report(accounts: [saved], includeUsage: true)
+    XCTAssertEqual(live.partialCount, 1)
+    XCTAssertNil(live.accounts[0].usage)
+    let quota = await service.report(accounts: [saved], includeUsage: false, cached: true)
+    XCTAssertEqual(quota.partialCount, 0)
+    XCTAssertNil(quota.accounts[0].usage)
+  }
+
   private func account(_ id: String, timestamp: Date? = Date(timeIntervalSince1970: 100)) -> AccountRecord {
     AccountRecord(
       id: AccountID(id), displayName: id, detail: "", planName: "Saved plan",

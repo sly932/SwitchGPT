@@ -18,7 +18,25 @@ final class BackgroundUsageRefreshTests: XCTestCase {
     XCTAssertEqual(try Data(contentsOf: fixture.inactive), fixture.renewedAuth)
     let saved = try fixture.snapshots.overlay(on: fixture.accounts).accounts
     XCTAssertEqual(saved[0].usage.weekly.usedPercent, 12)
-    XCTAssertEqual(saved[1].usage, fixture.accounts[1].usage)
+    XCTAssertEqual(saved[0].usage.tokenActivity?.lifetimeTokens, 100)
+    XCTAssertFalse(saved[0].usage.tokenActivityIsStale)
+    XCTAssertEqual(saved[1].usage.weekly, fixture.accounts[1].usage.weekly)
+    XCTAssertEqual(saved[1].usage.tokenActivity, fixture.accounts[1].usage.tokenActivity)
+    XCTAssertTrue(saved[1].usage.tokenActivityIsStale)
+  }
+
+  func testTokenReadFailureUpdatesQuotaAndPreservesBackgroundHistory() async throws {
+    let fixture = try Fixture(daysUntilExpiry: 4, tokenResponseIsEmpty: true)
+    defer { fixture.remove() }
+    let result = try await fixture.refresh.run()
+
+    XCTAssertEqual(result.updatedCount, 2)
+    XCTAssertEqual(result.failedCount, 0)
+    let saved = try fixture.snapshots.overlay(on: fixture.accounts).accounts
+    XCTAssertEqual(saved.map(\.usage.weekly.usedPercent), [12, 12])
+    XCTAssertEqual(saved.map(\.usage.tokenActivity?.lifetimeTokens), [10, 10])
+    XCTAssertTrue(saved.allSatisfy(\.usage.tokenActivityIsStale))
+    XCTAssertEqual(saved.map(\.usage.tokenActivityRefreshedAt), fixture.accounts.map(\.usageRefreshedAt))
   }
 
   func testCredentialsWithMoreThanThreeDaysRemainingAreNotForcedToRenew() async throws {
@@ -91,7 +109,7 @@ final class BackgroundUsageRefreshTests: XCTestCase {
 
     init(
       sharedLogin: Bool = false, daysUntilExpiry: Int = 2, renewalSucceeds: Bool = true,
-      quotaFailsAfterRenewal: Bool = true
+      quotaFailsAfterRenewal: Bool = true, tokenResponseIsEmpty: Bool = false
     ) throws {
       root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
         .appendingPathComponent("switchgpt-job-" + UUID().uuidString, isDirectory: true)
@@ -146,6 +164,8 @@ final class BackgroundUsageRefreshTests: XCTestCase {
                     response["result"] = {"rateLimits": {"primary": {
                         "usedPercent": 12, "windowDurationMins": 10080, "resetsAt": 1900000000,
                     }}}
+            if method == "account/usage/read" and not \(tokenResponseIsEmpty ? "True" : "False"):
+                response["result"] = {"summary": {"lifetimeTokens": 100}}
             print(json.dumps(response), flush=True)
         """
       try binaryScript.write(to: fixtureBinary, atomically: false, encoding: .utf8)
@@ -157,15 +177,19 @@ final class BackgroundUsageRefreshTests: XCTestCase {
           AccountRecord(
             id: AccountID("fixture-\(index)"), displayName: "Fixture \(index)", detail: "",
             planName: "Pro", symbolName: "person", accent: .blue,
-            usage: AccountUsage(weekly: UsageWindow(usedPercent: 30, resetAt: Date())),
+            usage: AccountUsage(weekly: UsageWindow(usedPercent: 30, resetAt: Date()))
+              .withTokenActivity(.init(
+                lifetimeTokens: 10, peakDailyTokens: nil, longestRunningTurnSec: nil,
+                currentStreakDays: nil, longestStreakDays: nil, dailyUsageBuckets: nil)),
             source: .codexHome(path: profile.0.path),
             identityHash: try PinnedAuthenticationIdentityReader.identity(
-              fromAuthenticationData: profile.1).rawValue)
+              fromAuthenticationData: profile.1).rawValue,
+            usageRefreshedAt: Date(timeIntervalSince1970: 100))
         }
       try stateStore.save(PreviewState(accounts: accounts, currentAccountID: accounts[0].id))
       refresh = BackgroundUsageRefresh(
         reader: CodexAppServerQuotaReader(
-          codexBinaryURL: fixtureBinary, timeout: .seconds(2), includeTokenActivity: false),
+          codexBinaryURL: fixtureBinary, timeout: .seconds(2)),
         stateStore: stateStore, snapshotStore: snapshots,
         credentialSynchronizer: ActiveAccountCredentialSynchronizer(
           activeAuthenticationURL: active, accountsRootURL: accountsRoot))

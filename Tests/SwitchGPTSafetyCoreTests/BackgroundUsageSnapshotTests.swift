@@ -51,6 +51,112 @@ final class BackgroundUsageSnapshotTests: XCTestCase {
     XCTAssertNil(result.lastCompleteRefresh)
   }
 
+  func testCompleteAndPartialFailuresKeepSavedTokensUntilANewSuccess() throws {
+    let fixture = makeFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.directory) }
+    let original = Date(timeIntervalSince1970: 100)
+    let completeFailure = Date(timeIntervalSince1970: 200)
+    let partialFailure = Date(timeIntervalSince1970: 300)
+    let recovery = Date(timeIntervalSince1970: 400)
+    let saved = account("first", at: original)
+
+    try fixture.snapshots.save([:], for: [saved], refreshedAt: completeFailure)
+    let failed = try XCTUnwrap(fixture.snapshots.overlay(on: [saved]).accounts.first)
+    XCTAssertEqual(failed.usage.weekly.usedPercent, 10)
+    XCTAssertEqual(failed.usageRefreshedAt, original)
+    XCTAssertEqual(failed.usage.tokenActivity?.lifetimeTokens, 10)
+    XCTAssertEqual(failed.usage.tokenActivityRefreshedAt, original)
+    XCTAssertEqual(failed.usage.tokenActivityAttemptedAt, completeFailure)
+    XCTAssertTrue(failed.usage.tokenActivityIsStale)
+
+    try fixture.snapshots.save(
+      [saved.id: snapshot(30, tokens: nil)], for: [saved], refreshedAt: partialFailure)
+    let partial = try XCTUnwrap(fixture.snapshots.overlay(on: [saved]).accounts.first)
+    XCTAssertEqual(partial.usage.weekly.usedPercent, 30)
+    XCTAssertEqual(partial.usageRefreshedAt, partialFailure)
+    XCTAssertEqual(partial.usage.tokenActivity?.lifetimeTokens, 10)
+    XCTAssertEqual(partial.usage.tokenActivityRefreshedAt, original)
+    XCTAssertEqual(partial.usage.tokenActivityAttemptedAt, partialFailure)
+    XCTAssertTrue(partial.usage.tokenActivityIsStale)
+
+    try fixture.snapshots.save([saved.id: snapshot(35, tokens: 0)], for: [saved], refreshedAt: recovery)
+    let recovered = try XCTUnwrap(fixture.snapshots.overlay(on: [saved]).accounts.first)
+    XCTAssertEqual(recovered.usage.weekly.usedPercent, 35)
+    XCTAssertEqual(recovered.usage.tokenActivity?.lifetimeTokens, 0)
+    XCTAssertEqual(recovered.usage.tokenActivityRefreshedAt, recovery)
+    XCTAssertEqual(recovered.usage.tokenActivityAttemptedAt, recovery)
+    XCTAssertTrue(recovered.usage.tokenActivityWasLoaded)
+    XCTAssertFalse(recovered.usage.tokenActivityIsStale)
+  }
+
+  func testOverlayKeepsNewerQuotaAndAttemptWhenOlderReadReturnsNewerTokenData() throws {
+    let fixture = makeFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.directory) }
+    let original = Date(timeIntervalSince1970: 100)
+    let tokenSuccess = Date(timeIntervalSince1970: 200)
+    let backgroundFailure = Date(timeIntervalSince1970: 300)
+    let foregroundFailure = Date(timeIntervalSince1970: 400)
+    let saved = account("first", at: original)
+    try fixture.snapshots.save(
+      [saved.id: snapshot(30, tokens: nil)], for: [saved], refreshedAt: backgroundFailure)
+    try fixture.snapshots.save(
+      [saved.id: snapshot(20, tokens: 200)], for: [saved], refreshedAt: tokenSuccess)
+    let background = try XCTUnwrap(fixture.snapshots.overlay(on: [saved]).accounts.first)
+    XCTAssertEqual(background.usage.weekly.usedPercent, 30)
+    XCTAssertEqual(background.usage.tokenActivity?.lifetimeTokens, 200)
+    XCTAssertEqual(background.usage.tokenActivityAttemptedAt, backgroundFailure)
+
+    var foreground = saved
+    foreground.usage = saved.usage.applyingTokenActivityAttempt(
+      from: snapshot(40, tokens: nil).usage, at: foregroundFailure, previousUsageRefreshedAt: original)
+    foreground.usageRefreshedAt = foregroundFailure
+    let combined = try XCTUnwrap(fixture.snapshots.overlay(on: [foreground]).accounts.first)
+    XCTAssertEqual(combined.usage.weekly.usedPercent, 40)
+    XCTAssertEqual(combined.usageRefreshedAt, foregroundFailure)
+    XCTAssertEqual(combined.usage.tokenActivity?.lifetimeTokens, 200)
+    XCTAssertEqual(combined.usage.tokenActivityRefreshedAt, tokenSuccess)
+    XCTAssertEqual(combined.usage.tokenActivityAttemptedAt, foregroundFailure)
+    XCTAssertTrue(combined.usage.tokenActivityIsStale)
+  }
+
+  func testFailureOnlyAppliesToAttemptedAndUnchangedProfiles() throws {
+    let fixture = makeFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.directory) }
+    let earlier = Date(timeIntervalSince1970: 100)
+    let later = Date(timeIntervalSince1970: 200)
+    let accounts = [account("first", at: earlier), account("second", at: earlier)]
+    try fixture.snapshots.save(
+      [:], for: accounts, attemptedAccountIDs: [accounts[0].id], refreshedAt: later)
+    let updated = try fixture.snapshots.overlay(on: accounts).accounts
+    XCTAssertTrue(updated[0].usage.tokenActivityIsStale)
+    XCTAssertEqual(updated[1], accounts[1])
+
+    let relocated = [account("first", at: earlier, path: "/new-profile"), accounts[1]]
+    XCTAssertEqual(try fixture.snapshots.overlay(on: relocated).accounts, relocated)
+  }
+
+  func testTokenOrderingPreservesFractionalSecondsInSavedState() throws {
+    let fixture = makeFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.directory) }
+    let success = Date(timeIntervalSince1970: 100.125)
+    let failure = Date(timeIntervalSince1970: 100.5)
+    var saved = account("first", at: success)
+    saved.usage = saved.usage.applyingTokenActivityAttempt(
+      from: nil, at: failure, previousUsageRefreshedAt: success)
+    let persistence = PreviewStateFileStore(fileURL: fixture.directory.appendingPathComponent("preview-state.json"))
+    try persistence.save(PreviewState(accounts: [saved], currentAccountID: saved.id))
+    let reloaded = try XCTUnwrap(persistence.load()?.accounts.first)
+
+    XCTAssertEqual(reloaded.usage.tokenActivityRefreshedAt, success)
+    XCTAssertEqual(reloaded.usage.tokenActivityAttemptedAt, failure)
+    XCTAssertTrue(reloaded.usage.tokenActivityIsStale)
+    try fixture.snapshots.save([saved.id: snapshot(20)], for: [saved], refreshedAt: success)
+    let overlaid = try XCTUnwrap(fixture.snapshots.overlay(on: [reloaded]).accounts.first)
+    XCTAssertEqual(overlaid.usage.tokenActivityRefreshedAt, success)
+    XCTAssertEqual(overlaid.usage.tokenActivityAttemptedAt, failure)
+    XCTAssertTrue(overlaid.usage.tokenActivityIsStale)
+  }
+
   func testOverlayIgnoresMissingCacheAndRejectsUntrustedFile() throws {
     let fixture = makeFixture()
     defer { try? FileManager.default.removeItem(at: fixture.directory) }
@@ -111,9 +217,14 @@ final class BackgroundUsageSnapshotTests: XCTestCase {
       usageRefreshedAt: date)
   }
 
-  private func snapshot(_ usedPercent: Int) -> AccountQuotaSnapshot {
-    AccountQuotaSnapshot(planName: "ChatGPT Pro", usage: AccountUsage(
-      weekly: UsageWindow(usedPercent: usedPercent, resetAt: Date(timeIntervalSince1970: 1_000)),
-      tokenActivityWasLoaded: true))
+  private func snapshot(_ usedPercent: Int, tokens: Int? = 10) -> AccountQuotaSnapshot {
+    let quota = AccountUsage(
+      weekly: UsageWindow(usedPercent: usedPercent, resetAt: Date(timeIntervalSince1970: 1_000)))
+    let usage = tokens.map {
+      quota.withTokenActivity(.init(
+        lifetimeTokens: $0, peakDailyTokens: nil, longestRunningTurnSec: nil,
+        currentStreakDays: nil, longestStreakDays: nil, dailyUsageBuckets: nil))
+    } ?? quota
+    return AccountQuotaSnapshot(planName: "ChatGPT Pro", usage: usage)
   }
 }

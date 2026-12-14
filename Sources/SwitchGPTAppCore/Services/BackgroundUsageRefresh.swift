@@ -102,7 +102,9 @@ public struct BackgroundUsageRefresh: Sendable {
       }
     }
     try trace.measure(.saveSnapshots) {
-      try snapshotStore.save(snapshots, for: accounts, refreshedAt: refreshedAt)
+      try snapshotStore.save(
+        snapshots, for: accounts, attemptedAccountIDs: Set(batch.profiles.map { $0.account.id }),
+        refreshedAt: refreshedAt)
     }
     let failedCount = batch.profiles.count - snapshots.count
     trace.batchFinished(updated: snapshots.count, failed: failedCount, partial: partialCount)
