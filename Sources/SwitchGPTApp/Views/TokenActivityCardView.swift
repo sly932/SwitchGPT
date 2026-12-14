@@ -59,7 +59,14 @@ struct TokenActivityCardView: View {
       }
 
       if let activity {
-        summary(activity)
+        VStack(alignment: .leading, spacing: 6) {
+          summary(activity)
+          if let latestActiveDate = allAccounts?.latestRecordedActiveDate {
+            Text(L10n.format("最近一段连续使用截至 %@。", latestActiveDate))
+              .font(.system(size: 11))
+              .foregroundStyle(.secondary)
+          }
+        }
         chartSection(activity)
       } else {
         ContentUnavailableView(
@@ -319,10 +326,7 @@ struct TokenActivityCardView: View {
   }
 
   private func metrics(for activity: AccountTokenActivity) -> [Metric] {
-    let currentStreak = activity.currentStreakDays.map { days in
-      L10n.format(allAccounts?.currentStreakIsLowerBound == true ? "至少 %d 天" : "%d days", days)
-    }
-    let unknownStreak = allAccounts == nil ? L10n.string("暂无数据") : L10n.string("无法确认")
+    let displayedStreak = activity.currentStreakDays.map { L10n.format("%d days", $0) }
     return [
       Metric(
         title: L10n.string("累计 Token 数"), value: compactNumber(activity.lifetimeTokens),
@@ -334,9 +338,9 @@ struct TokenActivityCardView: View {
         title: L10n.string("最长单轮时长"), value: durationString(activity.longestRunningTurnSec),
         accessibilityValue: durationString(activity.longestRunningTurnSec)),
       Metric(
-        title: L10n.string("当前连续天数"),
-        value: currentStreak ?? (allAccounts == nil ? "—" : unknownStreak),
-        accessibilityValue: currentStreak ?? unknownStreak),
+        title: L10n.string(allAccounts == nil ? "当前连续天数" : "最近已记录连续天数"),
+        value: displayedStreak ?? "—",
+        accessibilityValue: displayedStreak ?? L10n.string("暂无数据")),
       Metric(
         title: L10n.string(allAccounts == nil ? "最长连续天数" : "最长已记录连续天数"),
         value: activity.longestStreakDays.map { L10n.format("%d days", $0) } ?? "—",

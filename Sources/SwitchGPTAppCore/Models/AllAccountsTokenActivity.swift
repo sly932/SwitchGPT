@@ -7,7 +7,7 @@ public struct AllAccountsTokenActivity: Equatable, Sendable {
   public let contributingAccountCount: Int
   public let hasMissingData: Bool
   public let hasStaleTokenActivity: Bool
-  public let currentStreakIsLowerBound: Bool
+  public let latestRecordedActiveDate: String?
   public let activityCalendar: TokenActivityCalendar
 
   public init(accounts: [AccountRecord], now: Date = Date()) {
@@ -22,12 +22,12 @@ public struct AllAccountsTokenActivity: Equatable, Sendable {
     }
     guard !activities.isEmpty else {
       activity = nil
-      currentStreakIsLowerBound = false
+      latestRecordedActiveDate = nil
       return
     }
 
     let lifetimeTokens = activities.compactMap(\.lifetimeTokens)
-    var byDate: [Date: (tokens: Int, accountCount: Int)] = [:]
+    var byDate: [Date: Int] = [:]
     let dailyRecordsWereReturned = activities.contains { $0.dailyUsageBuckets != nil }
     for item in activities {
       // Match the individual chart: a duplicate date within one snapshot uses the last record.
@@ -38,54 +38,36 @@ public struct AllAccountsTokenActivity: Equatable, Sendable {
         guard let date = activityCalendar.date(for: key), date <= activityCalendar.today else {
           continue
         }
-        byDate[date, default: (0, 0)].tokens += tokens
-        byDate[date, default: (0, 0)].accountCount += 1
+        byDate[date, default: 0] += tokens
       }
     }
 
     let days = byDate.sorted { $0.key < $1.key }
-    let peak = days.lazy.filter { $0.key >= activityCalendar.firstWeekStart }.map { $0.value.tokens }.max()
+    let peak = days.lazy.filter { $0.key >= activityCalendar.firstWeekStart }.map(\.value).max()
     let calendar = activityCalendar.calendar
     var runLength = 0
     var longestRun = 0
-    var runStart: Date?
     var lastActiveDate: Date?
-    for (date, entry) in days where entry.tokens > 0 {
+    for (date, tokens) in days where tokens > 0 {
       if calendar.date(byAdding: .day, value: -1, to: date) == lastActiveDate {
         runLength += 1
       } else {
-        runStart = date
         runLength = 1
       }
       longestRun = max(longestRun, runLength)
       lastActiveDate = date
     }
 
-    func isConfirmedZero(_ date: Date) -> Bool {
-      guard let totals = byDate[date] else { return false }
-      return totals.tokens == 0 && totals.accountCount == accounts.count
-    }
-
-    let today = activityCalendar.today
-    let yesterday = calendar.date(byAdding: .day, value: -1, to: today)!
-    let currentStreak: Int?
-    if let lastActiveDate, lastActiveDate >= yesterday, let runStart {
-      currentStreak = runLength
-      let dayBeforeRun = calendar.date(byAdding: .day, value: -1, to: runStart)!
-      currentStreakIsLowerBound = !isConfirmedZero(dayBeforeRun)
-    } else {
-      currentStreak = isConfirmedZero(today) && isConfirmedZero(yesterday) ? 0 : nil
-      currentStreakIsLowerBound = false
-    }
+    latestRecordedActiveDate = lastActiveDate.map { activityCalendar.key(for: $0) }
 
     activity = AccountTokenActivity(
       lifetimeTokens: lifetimeTokens.isEmpty ? nil : lifetimeTokens.reduce(0, +),
       peakDailyTokens: peak,
       longestRunningTurnSec: activities.compactMap(\.longestRunningTurnSec).max(),
-      currentStreakDays: currentStreak,
+      currentStreakDays: days.isEmpty ? nil : runLength,
       longestStreakDays: days.isEmpty ? nil : longestRun,
-      dailyUsageBuckets: dailyRecordsWereReturned ? days.map { date, entry in
-        .init(startDate: activityCalendar.key(for: date), tokens: entry.tokens)
+      dailyUsageBuckets: dailyRecordsWereReturned ? days.map { date, tokens in
+        .init(startDate: activityCalendar.key(for: date), tokens: tokens)
       } : nil
     )
   }

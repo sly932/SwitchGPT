@@ -17,7 +17,7 @@ final class AllAccountsTokenActivityTests: XCTestCase {
         .init(startDate: "2026-10-09", tokens: 50)]))
     XCTAssertEqual(summary.contributingAccountCount, 2)
     XCTAssertFalse(summary.hasMissingData)
-    XCTAssertFalse(summary.currentStreakIsLowerBound)
+    XCTAssertEqual(summary.latestRecordedActiveDate, "2026-10-09")
   }
 
   func testIncludesLastSuccessfulActivityFromStaleAccounts() {
@@ -45,10 +45,10 @@ final class AllAccountsTokenActivityTests: XCTestCase {
     XCTAssertEqual(summary.activity?.peakDailyTokens, 30)
     XCTAssertEqual(summary.activity?.longestStreakDays, 3)
     XCTAssertEqual(summary.activity?.currentStreakDays, 1)
-    XCTAssertTrue(summary.currentStreakIsLowerBound)
+    XCTAssertEqual(summary.latestRecordedActiveDate, "2026-12-11")
   }
 
-  func testCurrentStreakCrossesUtcYearsAndRemainsUnknownAfterMissingRecentDays() {
+  func testLatestRecordedStreakCrossesYearsAndSurvivesMissingRecentDays() {
     let first = account("first", activity: activity(0, days: [
       .init(startDate: "2026-12-29", tokens: 0),
       .init(startDate: "2026-12-30", tokens: 20),
@@ -60,12 +60,24 @@ final class AllAccountsTokenActivityTests: XCTestCase {
     let summary = AllAccountsTokenActivity(accounts: [first, second], now: date("2027-01-02"))
     XCTAssertEqual(summary.activity?.currentStreakDays, 3)
     XCTAssertEqual(summary.activity?.longestStreakDays, 3)
-    XCTAssertTrue(summary.currentStreakIsLowerBound)
+    XCTAssertEqual(summary.latestRecordedActiveDate, "2027-01-01")
 
     let afterGap = AllAccountsTokenActivity(accounts: [first, second], now: date("2027-01-03"))
-    XCTAssertNil(afterGap.activity?.currentStreakDays)
+    XCTAssertEqual(afterGap.activity?.currentStreakDays, 3)
     XCTAssertEqual(afterGap.activity?.longestStreakDays, 3)
-    XCTAssertFalse(afterGap.currentStreakIsLowerBound)
+    XCTAssertEqual(afterGap.latestRecordedActiveDate, "2027-01-01")
+  }
+
+  func testTrailingZeroDoesNotChangeTheLatestRecordedActiveRun() {
+    let account = account("first", activity: activity(0, days: [
+      .init(startDate: "2026-12-10", tokens: 10),
+      .init(startDate: "2026-12-11", tokens: 10),
+      .init(startDate: "2026-12-12", tokens: 0),
+    ]))
+    let summary = AllAccountsTokenActivity(accounts: [account], now: date("2026-12-14"))
+    XCTAssertEqual(summary.activity?.currentStreakDays, 2)
+    XCTAssertEqual(summary.activity?.longestStreakDays, 2)
+    XCTAssertEqual(summary.latestRecordedActiveDate, "2026-12-11")
   }
 
   func testExplicitZeroIsDifferentFromMissingDailyRecords() {
@@ -80,7 +92,8 @@ final class AllAccountsTokenActivityTests: XCTestCase {
     let missing = account("missing", activity: activity(nil, days: []))
     let partial = AllAccountsTokenActivity(accounts: [zeros, missing], now: date("2026-12-11"))
     XCTAssertEqual(partial.activity?.peakDailyTokens, 0)
-    XCTAssertNil(partial.activity?.currentStreakDays)
+    XCTAssertEqual(partial.activity?.currentStreakDays, 0)
+    XCTAssertNil(partial.latestRecordedActiveDate)
     XCTAssertTrue(partial.hasMissingData)
     XCTAssertFalse(partial.hasStaleTokenActivity)
   }
@@ -107,6 +120,8 @@ final class AllAccountsTokenActivityTests: XCTestCase {
     XCTAssertEqual(summary.activity?.lifetimeTokens, 0)
     XCTAssertNil(summary.activity?.peakDailyTokens)
     XCTAssertNil(summary.activity?.dailyUsageBuckets)
+    XCTAssertNil(summary.activity?.currentStreakDays)
+    XCTAssertNil(summary.latestRecordedActiveDate)
     XCTAssertEqual(summary.accountCount, 2)
     XCTAssertEqual(summary.contributingAccountCount, 1)
     XCTAssertTrue(summary.hasMissingData)

@@ -26,13 +26,14 @@ source += '''
     tests.testUsesDailyTotalsAndActualLongestTurnAcrossAccounts()
     tests.testIncludesLastSuccessfulActivityFromStaleAccounts()
     tests.testPeakUsesTheRenderedDateRangeAndLongestStreakUsesReturnedHistory()
-    tests.testCurrentStreakCrossesUtcYearsAndRemainsUnknownAfterMissingRecentDays()
+    tests.testLatestRecordedStreakCrossesYearsAndSurvivesMissingRecentDays()
+    tests.testTrailingZeroDoesNotChangeTheLatestRecordedActiveRun()
     tests.testExplicitZeroIsDifferentFromMissingDailyRecords()
     tests.testFixedColorBandsAtEveryTokenThreshold()
     tests.testUnknownValuesStayUnknownAndPartialDataIsIdentified()
     tests.testDuplicateDateWithinOneAccountUsesLatestValueBeforeSummingAccounts()
     await tests.testSummaryNeverFetchesAndFollowsBothExistingRefreshPathsAndRemoval()
-    print("PASS: 9 token summary regression cases (standalone Swift assertions)")
+    print("PASS: 10 token summary regression cases (standalone Swift assertions)")
   }
 }
 '''
