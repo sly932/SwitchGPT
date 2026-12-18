@@ -8,8 +8,9 @@
 ## 项目规则与工作区
 
 - 项目规则以 `main` 跟踪的 `AGENTS.md` 为准。在旧分支、分离 HEAD 或仅有未跟踪规则文件的目录开启任务时，先用 `git show main:AGENTS.md` 核对。修改规则也走独立任务分支，合入后由新任务继承。
-- 固定集成工作区为 `~/projects/_worktrees/SwitchGPT/main-shenliyuan/`，实际检出 `main`。`shenliyuan` 是历史分支。个人仓库 `git@github.com:sly932/SwitchGPT.git` 是唯一远端 `origin`，本地 `main` 跟踪 `origin/main`。
-- 原有 `~/projects/SwitchGPT/` 中的未提交和未跟踪内容归原工作区。处理前先确认归属与目标，禁止擅自丢弃、搬移或合并。
+- `~/projects/SwitchGPT/` 是唯一常驻工作区，保存共享的 `.git/`，检出唯一常驻分支 `main`，用于集成和本机交付。个人仓库 `git@github.com:sly932/SwitchGPT.git` 是唯一远端 `origin`，本地 `main` 跟踪 `origin/main`。
+- `~/projects/_worktrees/SwitchGPT/` 只放独立任务的临时 worktree。任务交付后按下文清理。没有进行中或待交付的任务时，该目录可以为空。
+- 各工作区的未提交和未跟踪内容归原工作区。处理前先确认归属与目标，禁止擅自丢弃、搬移或合并。
 
 ## 业务规则
 
@@ -29,15 +30,15 @@
 
 - **切换账号。** 先刷新目标账号额度并核对身份。额度读取失败或身份不匹配时阻止切换。Token 历史缓存不能替代本次额度读取。通过预检并由用户确认后，才可执行实际桌面切换。
 - **CLI。** `switchgpt quota` 查询各账号额度，`switchgpt usage` 另含各账号 Token 摘要和每日记录。要复算全账号总览，需按上述规则汇总 `accounts[].usage`。两者默认实时只读，`--cached` 读取快照。逐账号检查 `status`，缓存中的 `partial` 可能带有上次成功的 Token 记录。`switchgpt refresh` 会写入快照并可能续期托管凭据。
-- **Skill。** 在仓库的 `skills/switchgpt-accounts/` 维护只读查询，在 `skills/switchgpt-usage-plan/` 维护使用计划。全局 `~/.agents/skills/<名称>` 链接到固定集成工作区的同名目录，`~/.codex/skills/<名称>` 再链接到该全局入口。更新后核对实际链接和读到的正文。
+- **Skill。** 在仓库的 `skills/switchgpt-accounts/` 维护只读查询，在 `skills/switchgpt-usage-plan/` 维护使用计划。全局 `~/.agents/skills/<名称>` 链接到 `~/projects/SwitchGPT/skills/<名称>/`，`~/.codex/skills/<名称>` 再链接到该全局入口。更新后核对实际链接和读到的正文。
 
 ## 开发、验证与交付
 
-1. **核对基线。** 开工先执行 `git fetch origin main`，核对本地 `main` 与 `origin/main` 的提交及差异。仅在本地落后且固定集成工作区干净时快进同步。若本地领先或分叉，先核清额外提交的归属，禁止夹带无关提交或覆盖本地工作。
+1. **核对基线。** 开工先执行 `git fetch origin main`，核对本地 `main` 与 `origin/main` 的提交及差异。仅在本地落后且主工作区干净时快进同步。若本地领先或分叉，先核清额外提交的归属，禁止夹带无关提交或覆盖本地工作。
 2. **独立开发。** 默认从最新本地 `main` 创建本地 fix 分支和独立 worktree，放在 `~/projects/_worktrees/SwitchGPT/<任务名>/`。用户指定其他基线或目标时按当次要求执行。默认保留任务分支在本地，无需 PR。
 3. **提交前检查。** 审查实际差异和暂存范围，运行受影响的检查及 `git diff --cached --check`。执行 `./Scripts/audit-public-repo.sh` 并确认内容扫描实际运行。若脚本指定的 `rg` 不可用，使用 PATH 中的 `rg` 按脚本的范围与模式补扫。扫描异常、漏扫或命中尚未排除时，先处理再提交。
 4. **报告并确认。** 在任务 worktree 提交，向用户说明任务分支和提交、开发基线与远端提交、交付目标、改动、验证结果以及失败和未验项。保留分支和 worktree，等用户明确同意后才集成。用户对本次交付说「合并」即授权本地合入、普通推送 `origin/main` 和本次任务清理。用户明确仅合本地时跳过推送。其他分支推送、版本发布按用户明确授权执行。
-5. **交付前复核。** 同意后再次 `git fetch origin main`，检查源分支、目标分支及工作区状态，用 `git branch --show-current` 确认固定集成工作区实际检出的目标。若基线、任务提交或目标变化，复核差异，重跑受影响的检查，说明变化并重新取得同意。内容相同只确认一次。
+5. **交付前复核。** 同意后再次 `git fetch origin main`，检查源分支、目标分支及工作区状态。在 `~/projects/SwitchGPT/` 用 `git branch --show-current` 确认实际检出 `main`。若基线、任务提交或目标变化，复核差异，重跑受影响的检查，说明变化并重新取得同意。内容相同只确认一次。
 6. **集成和推送。** 合入已确认的任务提交。推送前用 `git log --oneline origin/main..main` 和 `git diff --stat origin/main main` 复核全部待推内容。按授权执行 `git push origin main`，禁止强推。推送后重新获取远端引用，核对 GitHub 上的提交，用 `git merge-base --is-ancestor <任务提交> origin/main` 确认远端覆盖本次修改。
 7. **清理。** 默认交付须核实远端覆盖，仅本地交付则核实指定的本地目标覆盖。检查任务 worktree 的已跟踪、未跟踪和忽略文件。确认没有待保留的内容或使用依赖后，用 `git worktree remove` 和 `git branch -d` 清理本次任务目录和本地 fix 分支。回读 Git 登记、分支和路径。核对失败时保留现场并说明原因。
 
@@ -48,6 +49,6 @@
 
 ## 功能改动后的本机安装
 
-- 每次功能修改在任务 worktree 完成验证并合并到本地 `main` 后，都要从 `~/projects/_worktrees/SwitchGPT/main-shenliyuan/` 运行 `./script/build_and_run.sh`。脚本会构建、安装或更新 `/Applications/switchgpt-sly.app`，并启动它。只运行 `swift build`、打开 `.build/dev-app` 中的临时包，或只提交代码，都不算完成本机交付。
+- 每次功能修改在任务 worktree 完成验证并合并到本地 `main` 后，都要从 `~/projects/SwitchGPT/` 运行 `./script/build_and_run.sh`。脚本会构建、安装或更新 `/Applications/switchgpt-sly.app`，并启动它。只运行 `swift build`、打开 `.build/dev-app` 中的临时包，或只提交代码，都不算完成本机交付。
 - 更新时必须先构建和验证新包，再停止旧的 `switchgpt-sly` 进程、替换应用，并保留可恢复的旧包。不能删除或覆盖 `~/Library/Application Support/SwitchGPT-sly` 中的账号数据；安装失败时恢复原应用。
 - 安装后核对 `/Applications/switchgpt-sly.app` 的实际运行路径、已添加账号和本次修改的可见行为，并报告构建、测试、安装及验收结果。若因环境限制无法完成安装或验收，要明确说明，不能声称功能已可在已安装应用中使用。
