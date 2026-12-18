@@ -5,16 +5,46 @@
 - SwitchGPT 是 macOS 上的 SwiftUI 工具，用于查看多个本机 ChatGPT 账号的套餐与 Work/Codex 额度，并提供经过确认的桌面账号切换流程。功能和安全边界以当前代码、`README.md`、`CONTRIBUTING.md` 为准；文档与实现不一致时先核查，不自行推断。
 - 应用界面主要位于 `Sources/SwitchGPTApp/`，账号、额度与持久化模型主要位于 `Sources/SwitchGPTAppCore/`。测试位于 `Tests/`。不要将本地认证文件、账号目录、token 或运行日志加入版本控制。
 
-## 分支与 worktree 流程
+## 项目规则与工作区
 
-- 项目级规则统一维护在 Git 跟踪的 `AGENTS.md`。
-- `main` 是本项目的默认主分支。普通任务以最新的本地 `main` 为开发基线和集成目标。用户明确指定其他分支时，按当次要求执行。固定集成工作区为 `~/projects/_worktrees/SwitchGPT/main-shenliyuan/`，目录沿用历史名称，实际检出 `main`。
-- 本地只保留个人仓库 `git@github.com:sly932/SwitchGPT.git` 作为远端 `origin`，`main` 跟踪 `origin/main`。默认从 `origin` 拉取。`shenliyuan` 保留为历史分支。
-- 每项独立修改默认从最新的本地 `main` 创建 fix 分支和单独的 worktree，放在 `~/projects/_worktrees/SwitchGPT/<任务名>/`。在任务 worktree 中开发、验证并提交，先向用户报告提交、验证结果及失败或未验证的项目。保留任务 worktree 和分支，等用户明确同意后才合入本地 `main` 或用户指定的本地目标分支。
-- 固定集成工作区用于集成和本机交付。集成前检查来源分支、目标分支、未提交改动和验证结果，并执行 `git branch --show-current` 核对实际检出的分支与目标一致。
-- 用户确认合入 `main` 后，默认先合入本地 `main`，再推送到 `origin/main` 并核对 GitHub 上的提交。用户只说「合并」就授权本地合入、推送和本次任务清理。用户明确要求只合入本地时，按本地合入和清理执行。推送其他分支或发布版本按用户的明确授权执行。
-- 合入本地 `main` 后，核对任务分支的提交已进入 `main`，且任务 worktree 没有待保留的未提交内容，然后删除本次任务的 worktree 和本地 fix 分支。可以在操作前告知，无需再次确认。核对 Git 的 worktree 登记、本地分支和目录后报告结果。遇到待保留改动或核对失败时，保留对应资源并说明原因。
-- 原有 `~/projects/SwitchGPT` 工作区中的未提交改动属于原工作区，不会自动进入新 worktree。处理这些改动前先确认归属与目标，不能擅自丢弃、搬移或合并。
+- 项目规则以 `main` 跟踪的 `AGENTS.md` 为准。在旧分支、分离 HEAD 或仅有未跟踪规则文件的目录开启任务时，先用 `git show main:AGENTS.md` 核对。修改规则也走独立任务分支，合入后由新任务继承。
+- 固定集成工作区为 `~/projects/_worktrees/SwitchGPT/main-shenliyuan/`，实际检出 `main`。`shenliyuan` 是历史分支。个人仓库 `git@github.com:sly932/SwitchGPT.git` 是唯一远端 `origin`，本地 `main` 跟踪 `origin/main`。
+- 原有 `~/projects/SwitchGPT/` 中的未提交和未跟踪内容归原工作区。处理前先确认归属与目标，禁止擅自丢弃、搬移或合并。
+
+## 业务规则
+
+业务口径变更时，在本节对应位置更新触发条件、结果和例外，同步核对实现、界面文案、CLI、相关 Skill 和回归用例。共享计算放在 `SwitchGPTAppCore`。
+
+### Token 与额度
+
+- **统计范围。** 单账号展示服务端摘要。全账号总览按已保存账号的有效 Token 记录汇总，缺失指标按未知处理。累计 Token 数相加，最长单轮取最大值。额度百分比不能推算剩余 Token 数。
+- **按日汇总。** 采用服务端的 `startDate` 日期键，按 UTC 日历判断相邻日期。同一账号同日重复记录取最后一条，再跨账号按日求和。单日峰值取每日热力图日期范围内截至今天的最高日合计。周一为每周起点，累计图只累加已返回的每日记录。
+- **连续使用。** 任一账号当天用量大于零就算一个活动日，同一天只计一次。中间缺日或当日合计为零时分段。「最长已记录连续天数」取全部记录中最长的一段。「最近已记录连续天数」从最后一个活动日向前数，并注明截至日期。末尾缺少新记录时保留已算出的结果。
+- **核对展示版本。** 单账号的 `currentStreakDays` 由服务端提供。总览若仍显示「当前连续天数」，先核查该版本的 `AllAccountsTokenActivity`。例如 `7efc2ae` 要求最后活动日在今天或昨天，缺少这两天的记录时会显示「无法确认」。验收「最近已记录连续天数」时应覆盖这种情况。
+- **热力图。** 同一模式的单账号、总览及图例共用 `TokenActivityColorScale` 固定分界，达到分界值进入深一档。每日为 5,000 万、3 亿、10 亿，每周为 2 亿、15 亿、50 亿，累计为 10 亿、50 亿、200 亿 Token。零用量与缺失日期分开显示。
+- **刷新。** 额度和 Token 分别更新。手动、启动和后台刷新失败时，只能沿用同一账号、身份和档案路径下最后一次有效的 Token 数据，标明未更新。首次读取失败显示缺失。重新取得有效结果时允许数值下降或归零。前后台结果乱序到达时，分别比较额度成功、Token 成功和 Token 尝试时间。
+- **重置卡。** 总数以 `resetCredits.availableCount` 为准，到期明细可能只返回一部分。套餐到期日期来自用户手动登记，与额度重置时间、重置卡到期时间分别处理。
+
+### 账号切换、CLI 与 Skill
+
+- **切换账号。** 先刷新目标账号额度并核对身份。额度读取失败或身份不匹配时阻止切换。Token 历史缓存不能替代本次额度读取。通过预检并由用户确认后，才可执行实际桌面切换。
+- **CLI。** `switchgpt quota` 查询各账号额度，`switchgpt usage` 另含各账号 Token 摘要和每日记录。要复算全账号总览，需按上述规则汇总 `accounts[].usage`。两者默认实时只读，`--cached` 读取快照。逐账号检查 `status`，缓存中的 `partial` 可能带有上次成功的 Token 记录。`switchgpt refresh` 会写入快照并可能续期托管凭据。
+- **Skill。** 在仓库的 `skills/switchgpt-accounts/` 维护只读查询，在 `skills/switchgpt-usage-plan/` 维护使用计划。全局 `~/.agents/skills/<名称>` 链接到固定集成工作区的同名目录，`~/.codex/skills/<名称>` 再链接到该全局入口。更新后核对实际链接和读到的正文。
+
+## 开发、验证与交付
+
+1. **核对基线。** 开工先执行 `git fetch origin main`，核对本地 `main` 与 `origin/main` 的提交及差异。仅在本地落后且固定集成工作区干净时快进同步。若本地领先或分叉，先核清额外提交的归属，禁止夹带无关提交或覆盖本地工作。
+2. **独立开发。** 默认从最新本地 `main` 创建本地 fix 分支和独立 worktree，放在 `~/projects/_worktrees/SwitchGPT/<任务名>/`。用户指定其他基线或目标时按当次要求执行。默认保留任务分支在本地，无需 PR。
+3. **提交前检查。** 审查实际差异和暂存范围，运行受影响的检查及 `git diff --cached --check`。执行 `./Scripts/audit-public-repo.sh` 并确认内容扫描实际运行。若脚本指定的 `rg` 不可用，使用 PATH 中的 `rg` 按脚本的范围与模式补扫。扫描异常、漏扫或命中尚未排除时，先处理再提交。
+4. **报告并确认。** 在任务 worktree 提交，向用户说明任务分支和提交、开发基线与远端提交、交付目标、改动、验证结果以及失败和未验项。保留分支和 worktree，等用户明确同意后才集成。用户对本次交付说「合并」即授权本地合入、普通推送 `origin/main` 和本次任务清理。用户明确仅合本地时跳过推送。其他分支推送、版本发布按用户明确授权执行。
+5. **交付前复核。** 同意后再次 `git fetch origin main`，检查源分支、目标分支及工作区状态，用 `git branch --show-current` 确认固定集成工作区实际检出的目标。若基线、任务提交或目标变化，复核差异，重跑受影响的检查，说明变化并重新取得同意。内容相同只确认一次。
+6. **集成和推送。** 合入已确认的任务提交。推送前用 `git log --oneline origin/main..main` 和 `git diff --stat origin/main main` 复核全部待推内容。按授权执行 `git push origin main`，禁止强推。推送后重新获取远端引用，核对 GitHub 上的提交，用 `git merge-base --is-ancestor <任务提交> origin/main` 确认远端覆盖本次修改。
+7. **清理。** 默认交付须核实远端覆盖，仅本地交付则核实指定的本地目标覆盖。检查任务 worktree 的已跟踪、未跟踪和忽略文件。确认没有待保留的内容或使用依赖后，用 `git worktree remove` 和 `git branch -d` 清理本次任务目录和本地 fix 分支。回读 Git 登记、分支和路径。核对失败时保留现场并说明原因。
+
+### 验证入口
+
+- 行为变化要核对对应测试和边界条件，缺少覆盖时补针对性用例。按改动范围运行 `xcrun swift test` 或相关专项检查。缺少 XCTest 时可用 `bash Scripts/check-token-activity-summary.sh`、`bash Scripts/check-account-details.sh`、`bash Scripts/check-accounts-cli.sh`、`bash Scripts/check-local-project-state.sh`，分别报告实际覆盖范围。涉及切换安全时先执行 `swift build --product SwitchGPTBootRecovery`，再运行 `swift run SwitchGPTSafetySimulator matrix`。
+- 纯规则或文档修改核对原文、引用、实际入口和差异。功能修改按下节完成安装和界面验收。
 
 ## 功能改动后的本机安装
 
